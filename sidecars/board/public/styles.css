@@ -467,9 +467,11 @@ button { cursor: pointer; }
   border: 0; background: none; padding: 2px 5px; margin-left: -5px; border-radius: var(--r-sm);
   display: inline-flex; align-items: center; gap: 6px;
   color: var(--kb-fg-muted); font-size: var(--t-xs); font-weight: 600;
+  transition: background .12s ease, color .12s ease;
 }
 .collapse-btn:hover { background: var(--kb-hover); color: var(--kb-fg); }
-.collapse-btn .chev { display: inline-block; font-size: 12px; width: 12px; text-align: center; }
+.collapse-btn .chev { display: inline-block; font-size: 12px; width: 12px; text-align: center; color: var(--kb-fg-faint); }
+.collapse-btn:hover .chev { color: var(--kb-fg-muted); }
 
 .list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 

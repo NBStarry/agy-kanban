@@ -1891,4 +1891,142 @@ describe('feishu integration and summarize (offline mock)', () => {
     assert.ok(roots.some((r) => r.key === 'p2:child'), 'p2:child must not attach across profiles');
     assert.equal(allNodes.get('p1:shared').children.length, 0);
   });
+
+  test('frontend aux pane makes project doing and todo sections collapsible with persistence and search auto-expand', () => {
+    const src = readFileSync(join(SIDECAR_DIR, 'public', 'app.js'), 'utf8');
+    class FakeNode {
+      constructor(tag, text = '') {
+        this.tag = tag;
+        this.className = '';
+        this.attrs = {};
+        this.dataset = {};
+        this.style = {};
+        this.children = [];
+        this.listeners = {};
+        this._text = text;
+      }
+      setAttribute(k, v) { this.attrs[k] = String(v); }
+      getAttribute(k) { return this.attrs[k] ?? null; }
+      addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+      appendChild(c) { this.children.push(c); return c; }
+      get firstChild() { return this.children[0] || null; }
+      removeChild(c) { const idx = this.children.indexOf(c); if (idx >= 0) this.children.splice(idx, 1); return c; }
+      set textContent(v) { this.children = []; this._text = String(v ?? ''); }
+      get textContent() { return this.children.length ? this.children.map((c) => c.textContent).join('') : this._text; }
+      click() { for (const fn of (this.listeners.click || [])) fn({ stopPropagation() {}, preventDefault() {}, target: this }); }
+      findAll(pred, out = []) {
+        if (pred(this)) out.push(this);
+        for (const c of this.children) c.findAll(pred, out);
+        return out;
+      }
+    }
+
+    const storage = {};
+    const bootAuxVm = () => {
+      const ctx = {
+        URL, URLSearchParams, Date, Math, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON, Error, Promise,
+        parseInt, parseFloat, isNaN, isFinite, encodeURI, encodeURIComponent,
+        setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {}, requestAnimationFrame: () => 0,
+        location: { pathname: '/', search: `?conversationId=${CONV_A}` },
+        localStorage: {
+          getItem: (k) => (k in storage ? storage[k] : null),
+          setItem: (k, v) => { storage[k] = String(v); },
+        },
+        document: {
+          readyState: 'loading',
+          addEventListener: () => {},
+          createElement: (tag) => new FakeNode(tag),
+          createTextNode: (t) => new FakeNode('#text', String(t)),
+          querySelector: () => null,
+          querySelectorAll: () => [],
+        },
+        window: null,
+        Node: FakeNode,
+        CSS: { escape: (s) => s },
+      };
+      ctx.window = ctx;
+      vm.runInNewContext(src, ctx, { filename: 'app.js' });
+      return ctx.window.__agyKanban;
+    };
+
+    const sampleData = {
+      scope: { all: false, workspaceKey: WS },
+      items: [
+        { id: 'REQ-001', title: '当前会话卡片', status: 'doing', priority: 'p1', workspaceKey: WS, sessions: [{ conversationId: CONV_A }] },
+        { id: 'REQ-002', title: '项目进行中卡片 Alpha', status: 'doing', priority: 'p2', workspaceKey: WS, sessions: [{ conversationId: CONV_B }] },
+        { id: 'REQ-003', title: '项目待办卡片 Beta', status: 'todo', priority: 'p2', workspaceKey: WS, sessions: [] },
+        { id: 'REQ-004', title: '已完成卡片 Gamma', status: 'done', priority: 'p2', workspaceKey: WS, sessions: [] },
+      ],
+      conversations: [],
+    };
+
+    const app1 = bootAuxVm();
+    assert.equal(app1.prefs.auxDoingCollapsed, false);
+    assert.equal(app1.prefs.auxTodoCollapsed, false);
+    assert.equal(app1.prefs.auxDoneOpen, false);
+
+    app1.state.data = sampleData;
+    const root = new FakeNode('div');
+    const secByLabel = (label) => root.children.find((s) => s.getAttribute('aria-label') === label);
+    const collapseBtn = (sec) => sec.findAll((n) => n.tag === 'button' && n.className.includes('collapse-btn'))[0];
+    const hasList = (sec) => sec.children.some((c) => c.className === 'list');
+
+    app1.renderAux(root);
+    // 当前会话 is always visible without a collapse button; 本项目进行中 & 本项目待办 start expanded; 已完成 starts collapsed.
+    assert.equal(collapseBtn(secByLabel('当前会话')), undefined);
+    assert.equal(hasList(secByLabel('当前会话')), true);
+    assert.equal(collapseBtn(secByLabel('本项目进行中')).getAttribute('aria-expanded'), 'true');
+    assert.ok(collapseBtn(secByLabel('本项目进行中')).textContent.includes('▾'));
+    assert.equal(hasList(secByLabel('本项目进行中')), true);
+    assert.equal(collapseBtn(secByLabel('本项目待办')).getAttribute('aria-expanded'), 'true');
+    assert.equal(hasList(secByLabel('本项目待办')), true);
+    assert.equal(collapseBtn(secByLabel('已完成')).getAttribute('aria-expanded'), 'false');
+    assert.equal(hasList(secByLabel('已完成')), false);
+
+    // Click 本项目进行中 -> collapses, persists in localStorage, hides its cards
+    collapseBtn(secByLabel('本项目进行中')).click();
+    assert.equal(app1.prefs.auxDoingCollapsed, true);
+    assert.equal(JSON.parse(storage['agy-kanban:prefs:aux']).auxDoingCollapsed, true);
+    assert.equal(collapseBtn(secByLabel('本项目进行中')).getAttribute('aria-expanded'), 'false');
+    assert.ok(collapseBtn(secByLabel('本项目进行中')).textContent.includes('▸'));
+    assert.equal(hasList(secByLabel('本项目进行中')), false);
+    assert.equal(hasList(secByLabel('当前会话')), true);
+    assert.equal(hasList(secByLabel('本项目待办')), true);
+
+    // Click 本项目待办 -> collapses & persists
+    collapseBtn(secByLabel('本项目待办')).click();
+    assert.equal(app1.prefs.auxTodoCollapsed, true);
+    assert.equal(JSON.parse(storage['agy-kanban:prefs:aux']).auxTodoCollapsed, true);
+    assert.equal(collapseBtn(secByLabel('本项目待办')).getAttribute('aria-expanded'), 'false');
+    assert.equal(hasList(secByLabel('本项目待办')), false);
+
+    // Smart search temporarily expands matching collapsed section without overwriting prefs
+    app1.state.filter.query = 'Alpha';
+    app1.renderAux(root);
+    assert.equal(app1.prefs.auxDoingCollapsed, true, 'search must not overwrite saved collapsed pref');
+    assert.equal(collapseBtn(secByLabel('本项目进行中')).getAttribute('aria-expanded'), 'true');
+    assert.equal(hasList(secByLabel('本项目进行中')), true);
+
+    // Clearing search restores collapsed state
+    app1.state.filter.query = '';
+    app1.renderAux(root);
+    assert.equal(collapseBtn(secByLabel('本项目进行中')).getAttribute('aria-expanded'), 'false');
+    assert.equal(hasList(secByLabel('本项目进行中')), false);
+
+    // Reloading from localStorage preserves collapsed prefs and clicking re-expands cleanly
+    const app2 = bootAuxVm();
+    assert.equal(app2.prefs.auxDoingCollapsed, true);
+    assert.equal(app2.prefs.auxTodoCollapsed, true);
+    app2.state.data = sampleData;
+    const root2 = new FakeNode('div');
+    app2.renderAux(root2);
+    const doingSec2 = root2.children.find((s) => s.getAttribute('aria-label') === '本项目进行中');
+    assert.equal(collapseBtn(doingSec2).getAttribute('aria-expanded'), 'false');
+    assert.equal(hasList(doingSec2), false);
+    collapseBtn(doingSec2).click();
+    assert.equal(app2.prefs.auxDoingCollapsed, false);
+    const doingSec2Open = root2.children.find((s) => s.getAttribute('aria-label') === '本项目进行中');
+    assert.equal(collapseBtn(doingSec2Open).getAttribute('aria-expanded'), 'true');
+    assert.equal(hasList(doingSec2Open), true);
+  });
 });

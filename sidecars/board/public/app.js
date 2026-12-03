@@ -51,6 +51,8 @@
     scopeMode: 'current',
     pickedWorkspace: '',
     doneCollapsed: false,
+    auxDoingCollapsed: false,
+    auxTodoCollapsed: false,
     auxDoneOpen: false,
     showArchived: false,
   }, rawPrefs);
@@ -1910,12 +1912,12 @@
       || String(b.completedAt || b.updatedAt || '').localeCompare(String(a.completedAt || a.updatedAt || '')));
   }
 
-  function renderAux() {
-    if (!els.auxBody) return;
-    clear(els.auxBody);
+  function renderAux(container = els.auxBody) {
+    if (!container) return;
+    clear(container);
     const allItems = items();
     if (!allItems.length) {
-      els.auxBody.appendChild(h('div', { class: 'list-empty list-empty-rich' },
+      container.appendChild(h('div', { class: 'list-empty list-empty-rich' },
         h('div', { class: 'ler-title' }, '还没有需求'),
         h('div', { class: 'ler-desc' }, '可以直接在上方输入记录，或从现有对话同步原话。'),
         h('div', { class: 'empty-actions' },
@@ -1935,7 +1937,7 @@
     const doneGroup = sortDoneGroup(visible.filter((i) => i.status === 'done' || (prefs.showArchived && i.status === 'archived')));
 
     if (!curConvGroup.length && !doingGroup.length && !todoGroup.length && !doneGroup.length) {
-      els.auxBody.appendChild(h('div', { class: 'list-empty list-empty-rich' },
+      container.appendChild(h('div', { class: 'list-empty list-empty-rich' },
         h('div', { class: 'ler-title' }, '没有符合筛选条件的需求'),
         h('div', { class: 'empty-actions' },
           h('button', {
@@ -1952,34 +1954,66 @@
       return;
     }
 
-    // 0. 当前会话 (N) — prioritized at top when opened alongside a conversation
+    // 0. 当前会话 (N) — always visible at top when opened alongside a conversation
     if (curConvGroup.length) {
       const sec = h('section', { class: 'aux-section', 'aria-label': '当前会话' },
         h('div', { class: 'section-head' },
           h('span', { class: 'section-title' }, h('span', { class: 'section-dot current' }), '当前会话', h('span', { class: 'section-count' }, `(${curConvGroup.length})`))),
         h('div', { class: 'list' }, curConvGroup.slice(0, 50).map((it) => card(it))));
-      els.auxBody.appendChild(sec);
+      container.appendChild(sec);
     }
 
     const doingTitle = CONV && inProjectScope ? '本项目进行中' : '进行中';
     const todoTitle = CONV && inProjectScope ? '本项目待办' : '待办';
 
-    // 1. (本项目)进行中 (N)
+    // 1. ▾/▸ (本项目)进行中 (N) — expanded by default, collapsible + auto-expands when searching
     if (doingGroup.length) {
-      const sec = h('section', { class: 'aux-section', 'aria-label': doingTitle },
-        h('div', { class: 'section-head' },
-          h('span', { class: 'section-title' }, h('span', { class: 'section-dot doing' }), doingTitle, h('span', { class: 'section-count' }, `(${doingGroup.length})`))),
-        h('div', { class: 'list' }, doingGroup.slice(0, 100).map((it) => card(it))));
-      els.auxBody.appendChild(sec);
+      const open = Boolean(!prefs.auxDoingCollapsed || S.filter.query);
+      const head = h('div', { class: 'section-head' },
+        h('button', {
+          type: 'button',
+          class: 'collapse-btn',
+          'aria-expanded': String(open),
+          onclick: () => {
+            prefs.auxDoingCollapsed = open;
+            savePrefs();
+            renderAux(container);
+          },
+        },
+        h('span', { class: 'chev', 'aria-hidden': 'true' }, open ? '▾' : '▸'),
+        h('span', { class: 'section-dot doing' }),
+        doingTitle,
+        h('span', { class: 'section-count' }, `(${doingGroup.length})`)));
+      const sec = h('section', { class: 'aux-section', 'aria-label': doingTitle }, head);
+      if (open) {
+        sec.appendChild(h('div', { class: 'list' }, doingGroup.slice(0, 100).map((it) => card(it))));
+      }
+      container.appendChild(sec);
     }
 
-    // 2. (本项目)待办 (N)
+    // 2. ▾/▸ (本项目)待办 (N) — expanded by default, collapsible + auto-expands when searching
     if (todoGroup.length) {
-      const sec = h('section', { class: 'aux-section', 'aria-label': todoTitle },
-        h('div', { class: 'section-head' },
-          h('span', { class: 'section-title' }, h('span', { class: 'section-dot todo' }), todoTitle, h('span', { class: 'section-count' }, `(${todoGroup.length})`))),
-        h('div', { class: 'list' }, todoGroup.slice(0, 100).map((it) => card(it))));
-      els.auxBody.appendChild(sec);
+      const open = Boolean(!prefs.auxTodoCollapsed || S.filter.query);
+      const head = h('div', { class: 'section-head' },
+        h('button', {
+          type: 'button',
+          class: 'collapse-btn',
+          'aria-expanded': String(open),
+          onclick: () => {
+            prefs.auxTodoCollapsed = open;
+            savePrefs();
+            renderAux(container);
+          },
+        },
+        h('span', { class: 'chev', 'aria-hidden': 'true' }, open ? '▾' : '▸'),
+        h('span', { class: 'section-dot todo' }),
+        todoTitle,
+        h('span', { class: 'section-count' }, `(${todoGroup.length})`)));
+      const sec = h('section', { class: 'aux-section', 'aria-label': todoTitle }, head);
+      if (open) {
+        sec.appendChild(h('div', { class: 'list' }, todoGroup.slice(0, 100).map((it) => card(it))));
+      }
+      container.appendChild(sec);
     }
 
     // 3. ▸ 已完成 (N) — collapsed by default, auto-expands when searching
@@ -1994,7 +2028,7 @@
           onclick: () => {
             prefs.auxDoneOpen = !open;
             savePrefs();
-            renderAux();
+            renderAux(container);
           },
         },
         h('span', { class: 'chev', 'aria-hidden': 'true' }, open ? '▾' : '▸'),
@@ -2014,7 +2048,7 @@
       if (open) {
         sec.appendChild(h('div', { class: 'list' }, doneGroup.slice(0, 100).map((it) => card(it))));
       }
-      els.auxBody.appendChild(sec);
+      container.appendChild(sec);
     }
   }
 
@@ -4259,6 +4293,7 @@
     prefs,
     refresh,
     render,
+    renderAux,
     fetchFeishuTasks,
     buildFeishuTree,
     safeFeishuUrl,
