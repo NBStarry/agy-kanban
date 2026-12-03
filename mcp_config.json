@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "board": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/kanban-mcp.mjs", "--data", "${PLUGIN_DATA}"]
+    }
+  }
+}

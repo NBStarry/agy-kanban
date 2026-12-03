@@ -1,0 +1,26 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "has_web_ui": true,
+  "display_name": "需求看板",
+  "description": "跨会话需求看板与当前聚焦助手，支持实时同步、会话跳转与进度延续",
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "需求看板",
+    "views": [
+      {
+        "path": "/",
+        "title": "需求看板",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE"
+      },
+      {
+        "path": "/board",
+        "title": "需求看板",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR"
+      }
+    ]
+  }
+}

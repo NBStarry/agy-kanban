@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Agy Kanban">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#7C3AED"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#bg)"/>
+  <rect x="12.75" y="12.75" width="102.5" height="102.5" rx="23.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1.5"/>
+  <!-- columns -->
+  <rect x="26" y="30" width="22" height="68" rx="6" fill="#FFFFFF" fill-opacity="0.16"/>
+  <rect x="53" y="30" width="22" height="68" rx="6" fill="#FFFFFF" fill-opacity="0.16"/>
+  <rect x="80" y="30" width="22" height="68" rx="6" fill="#FFFFFF" fill-opacity="0.16"/>
+  <!-- cards: todo -->
+  <rect x="29" y="34" width="16" height="12" rx="3" fill="#FFFFFF"/>
+  <rect x="29" y="50" width="16" height="12" rx="3" fill="#FFFFFF" fill-opacity="0.85"/>
+  <rect x="29" y="66" width="16" height="12" rx="3" fill="#FFFFFF" fill-opacity="0.7"/>
+  <!-- cards: doing (focus highlighted) -->
+  <rect x="56" y="34" width="16" height="16" rx="3" fill="#FBBF24"/>
+  <circle cx="64" cy="42" r="3" fill="#7C2D12"/>
+  <rect x="56" y="54" width="16" height="12" rx="3" fill="#FFFFFF" fill-opacity="0.85"/>
+  <!-- cards: done -->
+  <rect x="83" y="34" width="16" height="12" rx="3" fill="#34D399"/>
+  <path d="M87.5 40.2l2.6 2.6 4.6-5" fill="none" stroke="#064E3B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>需求看板</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1.5' y='2' width='3.6' height='12' rx='1.2' fill='%231a73e8'/%3E%3Crect x='6.2' y='2' width='3.6' height='8' rx='1.2' fill='%231a73e8'/%3E%3Crect x='10.9' y='2' width='3.6' height='5' rx='1.2' fill='%231a73e8'/%3E%3C/svg%3E">
+  <!-- Host bridge (window.sidecar): theme sync, workspace push, agent + UI actions. -->
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app" data-mode="aux" aria-busy="true">
+    <header class="topbar" id="topbar">
+      <div class="topbar-row topbar-primary">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="13" height="13"><rect x="1.5" y="2" width="3.6" height="12" rx="1.2"/><rect x="6.2" y="2" width="3.6" height="8" rx="1.2"/><rect x="10.9" y="2" width="3.6" height="5" rx="1.2"/></svg>
+          </span>
+          <span class="brand-title">需求看板</span>
+          <span class="sync-dot" id="sync-dot" data-state="connecting" title="正在连接…"></span>
+        </div>
+        <div class="view-tabs" id="view-tabs"></div>
+        <div class="topbar-actions" id="topbar-actions"></div>
+      </div>
+      <div class="topbar-row topbar-sub" id="topbar-sub"></div>
+    </header>
+    <main class="main" id="main">
+      <div class="loading" id="loading">
+        <span class="spinner" aria-hidden="true"></span>
+        <span>正在加载需求…</span>
+      </div>
+    </main>
+  </div>
+  <div id="drawer-root"></div>
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
