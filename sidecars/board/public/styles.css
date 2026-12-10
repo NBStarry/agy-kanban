@@ -9,6 +9,7 @@
   --kb-primary: var(--primary, #214ab2);
   --kb-primary-ink: var(--primary-foreground, #fff);
   --kb-error: var(--destructive, #aa2739);
+  --kb-warn: #b45309;
   --kb-todo: #5f6e83;
   --kb-doing: #234eb8;
   --kb-blocked: #a32c39;
@@ -25,6 +26,7 @@
   --kb-primary: var(--primary, #9fb8ff);
   --kb-primary-ink: var(--primary-foreground, #152238);
   --kb-error: var(--destructive, #f89daa);
+  --kb-warn: #fbbf24;
   --kb-todo: #aebdd4;
   --kb-doing: #a3baff;
   --kb-blocked: #ffabb4;
@@ -84,9 +86,18 @@ textarea {resize: vertical}
 .card-title, .text-button {padding-inline: 0; border-color: transparent; background: transparent; text-align: start; overflow-wrap: anywhere}
 .card-title {font-size: 14px; font-weight: 680; width: 100%; min-height: auto; padding: 2px 0}
 .card-title:focus-visible {outline: 2px solid var(--kb-primary); outline-offset: 2px}
+.card[data-status=done] .card-title {color: var(--kb-muted); text-decoration: line-through; text-decoration-thickness: 1px}
 .card .excerpt {color: var(--kb-muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere; font-size: 13px; margin-top: 2px}
-.card-meta {display: flex; flex-wrap: wrap; gap: 6px 8px; margin-top: 12px; overflow-wrap: anywhere}
-.status-chip, .session-chip {padding-inline: 6px; border-radius: 5px; background: color-mix(in srgb, var(--kb-status, var(--kb-doing)) 10%, var(--kb-panel)); color: var(--kb-status, var(--kb-doing)); font-size: 12px}
+.card-meta {display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 10px; overflow-wrap: anywhere}
+.status-chip, .session-chip {padding: 1px 7px; border-radius: 5px; background: color-mix(in srgb, var(--kb-status, var(--kb-doing)) 10%, var(--kb-panel)); color: var(--kb-status, var(--kb-doing)); font-size: 12px}
+.due-chip {display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 5px; font-size: 12px; font-weight: 550; font-variant-numeric: tabular-nums; background: color-mix(in srgb, var(--kb-todo) 10%, var(--kb-panel)); color: var(--kb-muted)}
+.due-chip[data-due=overdue] {background: color-mix(in srgb, var(--kb-error) 12%, var(--kb-panel)); color: var(--kb-error); border: 1px solid color-mix(in srgb, var(--kb-error) 28%, transparent)}
+.due-chip[data-due=soon] {background: color-mix(in srgb, var(--kb-warn) 14%, var(--kb-panel)); color: var(--kb-warn); border: 1px solid color-mix(in srgb, var(--kb-warn) 28%, transparent)}
+.due-chip[data-due=done] {opacity: .8}
+.card-action {margin-inline-start: auto; flex: none; white-space: nowrap; min-height: 28px; padding: 2px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; line-height: 1.4; border: 1px solid color-mix(in srgb, var(--kb-done) 38%, var(--kb-line)); color: var(--kb-done); background: color-mix(in srgb, var(--kb-done) 7%, var(--kb-panel)); transition: background .15s ease, border-color .15s ease, color .15s ease}
+.card-action:hover:not(:disabled) {background: var(--kb-done); color: var(--kb-primary-ink); border-color: var(--kb-done)}
+.card-action.is-done {border-color: var(--kb-line); color: var(--kb-muted); background: transparent}
+.card-action.is-done:hover:not(:disabled) {background: color-mix(in srgb, var(--kb-primary) 10%, var(--kb-panel)); color: var(--kb-primary); border-color: color-mix(in srgb, var(--kb-primary) 35%, var(--kb-line))}
 .empty {color: var(--kb-muted); font-size: 13px; padding: 15px 2px; text-align: center}
 .banner {overflow-wrap: anywhere; background: var(--kb-panel); border: 1px solid var(--kb-line); border-radius: 8px; padding: 9px 12px; margin-bottom: 10px; color: var(--kb-muted)}
 .error {color: var(--kb-error)}
@@ -116,4 +127,5 @@ textarea {resize: vertical}
   .board {grid-template-columns: minmax(0, 1fr)}
   .scope-context {flex-basis: 100%; padding-inline: 0; border-inline-start: 0}
   button, select, input, textarea {min-height: 44px}
+  .card-action {min-height: 32px}
 }

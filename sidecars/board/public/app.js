@@ -34,6 +34,9 @@
   let pending = 0;
   let loadSeq = 0;
   let dialog;
+  const toggling = new Set();
+  const DAY_MS = 86_400_000;
+  const pad2 = (n) => String(n).padStart(2, '0');
   app.dataset.mode = mode;
 
   function h(tag, attrs, ...children) {
@@ -213,16 +216,112 @@
       .filter(Boolean).join(' ');
   }
 
+  function formatDue(task, nowMs = Date.now()) {
+    const raw = Number(task?.due);
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    const now = new Date(nowMs);
+    const todayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    let y; let m; let d; let hh = 0; let mm = 0; let deadlineMs; let full;
+    if (task.allDay) {
+      const dt = new Date(raw);
+      y = dt.getUTCFullYear();
+      m = dt.getUTCMonth();
+      d = dt.getUTCDate();
+      deadlineMs = new Date(y, m, d, 23, 59, 59, 999).getTime();
+      full = `${y}-${pad2(m + 1)}-${pad2(d)}（全天）`;
+    } else {
+      const dt = new Date(raw);
+      y = dt.getFullYear();
+      m = dt.getMonth();
+      d = dt.getDate();
+      hh = dt.getHours();
+      mm = dt.getMinutes();
+      deadlineMs = raw;
+      full = `${y}-${pad2(m + 1)}-${pad2(d)} ${pad2(hh)}:${pad2(mm)}`;
+    }
+    const targetDayMs = new Date(y, m, d).getTime();
+    const dayDiff = Math.round((targetDayMs - todayMs) / DAY_MS);
+    const timeSuffix = task.allDay ? '' : ` ${pad2(hh)}:${pad2(mm)}`;
+    let shortDate;
+    if (dayDiff === 0) shortDate = '今天';
+    else if (dayDiff === 1) shortDate = '明天';
+    else if (dayDiff === -1) shortDate = '昨天';
+    else if (y === now.getFullYear()) shortDate = `${m + 1}/${d}`;
+    else shortDate = `${y}/${m + 1}/${d}`;
+    const isDone = statusOf(task) === 'done';
+    let tone = 'upcoming';
+    let prefix = 'DDL ';
+    if (isDone) {
+      tone = 'done';
+    } else if (nowMs > deadlineMs) {
+      tone = 'overdue';
+      prefix = '已逾期 ';
+    } else if (dayDiff === 0 || (deadlineMs - nowMs) <= DAY_MS) {
+      tone = 'soon';
+    }
+    return { tone, label: prefix + shortDate + timeSuffix, full };
+  }
+
+  function dueChip(task, detailed = false) {
+    const due = formatDue(task);
+    if (!due) return false;
+    const text = detailed
+      ? (due.tone === 'overdue' ? '已逾期 · ' + due.full : 'DDL · ' + due.full)
+      : due.label;
+    return h('span', { class: 'due-chip', 'data-due': due.tone, title: '截止时间：' + due.full }, text);
+  }
+
+  async function toggleComplete(task, event) {
+    event?.stopPropagation();
+    const key = task.profile + '|' + task.guid;
+    if (toggling.has(key)) return;
+    const nextCompleted = statusOf(task) !== 'done';
+    const workspace = scope === 'workspace' ? state.workspaceKey : '';
+    const target = {
+      workspace,
+      profile: task.profile,
+      guid: task.guid,
+      ...(task.tasklistGuid ? { tasklistGuid: task.tasklistGuid } : {}),
+      completed: nextCompleted,
+    };
+    toggling.add(key);
+    renderTasks();
+    try {
+      await write('/api/feishu/complete', target);
+      notify(nextCompleted ? '任务已完成' : '任务已重开');
+      await load();
+    } catch (e) {
+      notify(e.message || (nextCompleted ? '标记完成失败' : '重开任务失败'));
+    } finally {
+      toggling.delete(key);
+      if (state) renderTasks();
+    }
+  }
+
   function card(task, aux) {
+    const status = statusOf(task);
+    const isDone = status === 'done';
+    const key = task.profile + '|' + task.guid;
+    const busy = toggling.has(key);
     const excerpt = cardExcerpt(task.description);
-    return h('article', { class: 'card', 'data-status': statusOf(task) },
-      h('h3', {}, button(task.title || '未命名任务', (event) => openTask(task, event.currentTarget), { class: 'card-title', 'data-task-key': task.profile + '|' + task.guid })),
+    const actionLabel = busy ? (isDone ? '重开中…' : '完成中…') : (isDone ? '↺ 重开' : '✓ 完成');
+    return h('article', { class: 'card', 'data-status': status },
+      h('h3', {}, button(task.title || '未命名任务', (event) => openTask(task, event.currentTarget), { class: 'card-title', 'data-task-key': key })),
       excerpt && h('p', { class: 'excerpt' }, excerpt),
       h('div', { class: 'card-meta' }, [
-        aux && h('span', { class: 'status-chip' }, LABELS[statusOf(task)]),
+        aux && h('span', { class: 'status-chip' }, LABELS[status]),
+        dueChip(task),
         h('span', {}, task.tasklistName || '未分配清单'),
         (scope !== 'workspace' || !state.mapping) && h('span', {}, task.profileLabel || accountName(task.profile)),
         Boolean(task.sessions?.length) && h('span', { class: 'session-chip' }, task.sessions.length + ' 个关联会话'),
+        button(actionLabel, (event) => toggleComplete(task, event), {
+          class: isDone ? 'card-action is-done' : 'card-action',
+          'data-action': isDone ? 'reopen' : 'complete',
+          'data-complete-key': key,
+          disabled: busy,
+          title: isDone ? '点击重开此任务' : '点击标记为已完成',
+          'aria-label': (isDone ? '重开任务：' : '完成任务：') + (task.title || '未命名任务'),
+        }),
       ]));
   }
 
@@ -405,6 +504,7 @@
     const href = safeFeishuUrl(task.url);
     return h('div', {}, h('div', { class: 'task-meta' },
       h('span', { class: 'status-chip', 'data-status': status }, LABELS[status]),
+      dueChip(task, true),
       h('span', {}, [task.profileLabel || accountName(task.profile), task.tasklistName].filter(Boolean).join(' / ')),
       href && h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, '在飞书打开')),
     h('p', { class: 'description' }, task.description || '暂无描述'),
