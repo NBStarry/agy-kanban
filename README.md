@@ -19,7 +19,7 @@ Antigravity 的跨会话需求看板。飞书任务是唯一真源，MCP 和侧�
 - 处理：kanban_add、kanban_start、kanban_note、kanban_block、kanban_review、kanban_complete、kanban_reopen。
 - 绑定：kanban_workspace_config、kanban_bind_session。
 
-只为真实开发或工程需求显式创建任务，普通对话不会自动建卡。SessionStart 只读本地缓存，按会话注入一次简报；PreInvocation 在第一轮调用中提示当前任务及可能的验收表达，不自动改任务状态；Stop 只记活动和更新活跃时间，不强制续跑。交付后主动询问是否结单；明确验收后调用 kanban_complete。
+工程需求登记、进度衔接和验收结单遵循 [kanban Skill](skills/kanban/SKILL.md)，不再由全局规则注入；普通对话不会自动建卡。SessionStart 只读本地缓存，按会话注入一次简报；PreInvocation 在第一轮调用中提示当前任务及可能的验收表达，不自动改任务状态；Stop 只记活动和更新活跃时间，不强制续跑。交付后主动询问是否结单；明确验收后调用 kanban_complete。
 
 ## 本地数据
 
