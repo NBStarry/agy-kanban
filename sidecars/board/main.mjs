@@ -7,10 +7,10 @@ import { dirname, join, basename, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { GLOBAL_WORKSPACE, normalizeWorkspaceKey, resolveDataDir, workspaceDisplayName, PLUGIN_NAME } from '../../lib/paths.mjs';
-import { readBindings } from '../../lib/bindings.mjs';
+import { findTaskSessions, readBindings } from '../../lib/bindings.mjs';
 import { readRecentActivity } from '../../lib/activity.mjs';
 import { runKanban, KANBAN_STATUS_LABELS } from '../../lib/kanban.mjs';
-import { safeFeishuErrorCode, safeFeishuUrl } from '../../lib/feishu.mjs';
+import { readFeishuCache, safeFeishuErrorCode, safeFeishuUrl, taskForTasklist } from '../../lib/feishu.mjs';
 import { createConversationTracker, runAgentapi, isConversationId } from './conversations.mjs';
 
 const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), 'public');
@@ -154,6 +154,36 @@ export function createKanbanServer({
     normalizeWorkspaceKey, agentapi: callAgentapi, readActivity: () => readRecentActivity({ limit: 60 }, opts),
   });
 
+  async function sessionState(workspaceKey, sessionBinding, bindings, refresh) {
+    // workspace_config without selection flags only reads project/profile metadata.
+    const metadata = await kanban('workspace_config', { workspace: workspaceKey, refresh });
+    const cache = readFeishuCache(opts);
+    const tasklists = cache?.tasklists || [];
+    if (!sessionBinding) return { ...metadata, tasklists, tasks: [], total: 0, fetchedAt: cache?.fetchedAt ?? null };
+
+    const { profile, taskGuid, tasklistGuid } = sessionBinding;
+    const cached = !refresh && cache?.tasks.find((t) => t.profile === profile && t.guid === taskGuid
+      && (!tasklistGuid || t.tasklistGuids.includes(tasklistGuid)));
+    let task;
+    if (cached) {
+      const mapping = bindings.workspaces[sessionBinding.workspaceKey];
+      const list = tasklists.find((row) => row.profile === profile && row.guid === tasklistGuid)
+        || (tasklistGuid && {
+          guid: tasklistGuid,
+          ...(mapping?.profile === profile && mapping?.tasklistGuid === tasklistGuid && {
+            name: mapping.tasklistName,
+            sections: Object.entries(mapping.sections || {}).map(([role, guid]) => ({ role, guid })),
+          }),
+        });
+      task = { ...taskForTasklist(cached, list), sessions: findTaskSessions(profile, taskGuid, bindings) };
+    } else {
+      ({ task } = await kanban('get', { profile, guid: taskGuid, tasklistGuid: tasklistGuid || undefined,
+        workspace: workspaceKey }));
+    }
+    return { ...metadata, tasklists, tasks: [task], total: 1, fromCache: Boolean(cached),
+      fetchedAt: cached ? cache.fetchedAt : Date.now() };
+  }
+
   async function buildState(q = {}) {
     const conversationId = isConversationId(q.conversationId) ? q.conversationId : '';
     const current = conversationId ? liveTracker.get?.(conversationId) : null;
@@ -162,14 +192,18 @@ export function createKanbanServer({
     const currentWorkspace = workspace(q.currentWorkspace || current?.workspaceKey);
     const workspaceKey = workspace(q.workspace || currentWorkspace);
     const scope = q.scope || (q.allWorkspaces === '1' ? 'all' : 'workspace');
-    const result = await kanban('list', { scope, workspace: workspaceKey, profile: q.profile || undefined, limit: 1000, refresh: q.refresh === true });
+    const result = scope === 'session' ? null
+      : await kanban('list', { scope, workspace: workspaceKey, profile: q.profile || undefined, limit: 1000, refresh: q.refresh === true });
     const bindings = readBindings(opts);
+    const sessionBinding = conversationId ? bindings.sessions[conversationId] ?? null : null;
+    const data = result || await sessionState(workspaceKey, sessionBinding, bindings, q.refresh === true);
     const recentAll = liveTracker.recent?.({ limit: 30 }) || [];
     const keys = new Set([currentWorkspace, workspaceKey, ...Object.keys(bindings.workspaces), ...recentAll.map((c) => workspace(c.workspaceKey))]);
     keys.delete(GLOBAL_WORKSPACE);
     return {
-      ...result,
+      ...data,
       scope,
+      sessionBinding,
       workspaceKey,
       workspaceName: workspaceDisplayName(workspaceKey),
       currentWorkspace,

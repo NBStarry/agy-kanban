@@ -25,7 +25,7 @@
       }
     }
   } catch { /* no storage */ }
-  let scope = 'workspace';
+  let scope = mode === 'aux' && conversationId ? 'session' : 'workspace';
   let selectedWorkspace = '';
   let selectedProfile = '';
   let hostWorkspaces = params.has('workspace') ? [params.get('workspace')] : [];
@@ -126,6 +126,7 @@
     const mapping = data.mapping;
     const accountOptions = (data.accounts || []).map((account) => option(accountId(account), accountName(accountId(account))));
     const scopeControl = select([
+      ...(conversationId ? [option('session', '当前会话')] : []),
       option('workspace', '工作区'), option('all', '全部项目'),
       ...accountOptions.map((it) => option('account:' + it.value, '账号 · ' + it.textContent)),
     ], scope === 'account' ? 'account:' + selectedProfile : scope, {
@@ -133,30 +134,37 @@
         const value = event.target.value;
         scope = value.startsWith('account:') ? 'account' : value;
         selectedProfile = scope === 'account' ? value.slice(8) : '';
+        if (scope === 'session') search.value = '';
         load({ reset: true });
       },
     });
+    searchField.hidden = scope === 'session';
     const projects = new Map((data.workspaces || []).map(({ key, name }) => [key, name]));
     hostWorkspaces.forEach((key) => {
       if (!projects.has(key) && ![...projects.keys()].some((path) => 'file://' + path === key)) {
         projects.set(key, key.split(/[\\/]/).filter(Boolean).at(-1));
       }
     });
+    const sessionTitle = data.currentConversation?.displayTitle || data.currentConversation?.title || '当前会话';
+    const sessionSub = data.sessionBinding
+      ? [accountName(data.sessionBinding.profile), data.tasks?.[0]?.tasklistName || mapping?.tasklistName || workspaceName].filter(Boolean).join(' / ')
+      : [workspaceName ? '项目 · ' + workspaceName : '未识别工作区', '尚未绑定飞书任务'].join(' · ');
     scopeFields.replaceChildren(field('范围', scopeControl), scope === 'workspace' ? field('工作区', select([
       option('', '当前工作区'), ...[...projects].map(([key, name]) => option(key, name)),
     ], selectedWorkspace, { 'aria-label': '切换工作区', onchange: (event) => {
       selectedWorkspace = event.target.value;
       load({ reset: true });
     } })) : '', h('div', { class: 'scope-context' },
-      h('strong', {}, scope === 'all' ? '全部项目' : scope === 'account' ? accountName(selectedProfile) : workspaceName || '未识别工作区'),
-      h('span', {}, scope === 'all' ? '所有已配置账号的飞书任务'
-        : scope === 'account' ? '此账号的所有项目'
-          : [accountName(mapping?.profile || data.profile), mapping?.tasklistName || '未绑定项目清单'].join(' / ')),
+      h('strong', {}, scope === 'session' ? sessionTitle : scope === 'all' ? '全部项目' : scope === 'account' ? accountName(selectedProfile) : workspaceName || '未识别工作区'),
+      h('span', {}, scope === 'session' ? sessionSub
+        : scope === 'all' ? '所有已配置账号的飞书任务'
+          : scope === 'account' ? '此账号的所有项目'
+            : [accountName(mapping?.profile || data.profile), mapping?.tasklistName || '未绑定项目清单'].join(' / ')),
     ));
     actions.replaceChildren(
       button('刷新', () => load({ force: true }), { disabled: Boolean(pending) }),
       button('绑定工作区', () => openWorkspaceBind(workspaceKey, workspaceName), { disabled: workspaceKey === GLOBAL || !data.accounts?.some((a) => a.ok !== false) || Boolean(pending) }),
-      button('新建任务', openCreate, { class: 'primary', disabled: !creationLists().length || Boolean(pending), title: scope === 'workspace' ? '' : '请切换到具体工作区以创建任务' }),
+      button('新建任务', () => openCreate(), { class: 'primary', disabled: !creationLists().length || Boolean(pending), title: (scope === 'workspace' || scope === 'session') ? '' : '请切换到当前会话或具体工作区以创建任务' }),
     );
     const dot = document.querySelector('#sync-dot');
     dot.dataset.state = pending ? 'connecting' : loadError ? 'offline' : 'live';
@@ -176,7 +184,7 @@
     const groups = Object.fromEntries(Object.keys(LABELS).map((status) => [status, []]));
     for (const task of matched) groups[statusOf(task)].push(task);
     const failed = (data.accounts || []).filter((account) => account.ok === false &&
-      (scope === 'all' || accountId(account) === (mapping?.profile || data.profile || selectedProfile)));
+      (scope === 'all' || accountId(account) === (data.sessionBinding?.profile || mapping?.profile || data.profile || selectedProfile)));
     const banners = [
       loadError && h('p', { role: 'alert', class: 'banner error' }, '无法加载：' + loadError),
       failed.length > 0 && h('p', { role: 'status', class: 'banner error' }, failed.map((a) => accountName(accountId(a))).join('、') + ' 的飞书任务读取失败；请检查授权后刷新。'),
@@ -185,6 +193,30 @@
       query && !pending && h('p', { role: 'status', class: 'banner' }, matched.length ? '筛选结果：' + matched.length + ' 项任务' : '没有符合筛选条件的任务。'),
       data.total > tasks.length && !pending && h('p', { class: 'banner' }, '展示 ' + tasks.length + ' / ' + data.total + ' 项任务。'),
     ];
+    if (scope === 'session') {
+      const wsLabel = data.workspaceName || '工作区';
+      const switchToWorkspace = () => {
+        scope = 'workspace';
+        load({ reset: true });
+      };
+      const sessionContent = matched.length > 0
+        ? h('section', { class: 'session-view' },
+          h('div', { class: 'session-view-head' },
+            h('span', { class: 'session-view-title' }, '当前会话绑定任务'),
+            button('查看「' + wsLabel + '」全部任务 →', switchToWorkspace, { class: 'text-button session-switch' }),
+          ),
+          h('div', { class: 'stack session-stack' }, matched.map((item) => card(item, true))))
+        : (!pending && h('section', { class: 'session-empty' },
+          h('h3', {}, '当前会话尚未绑定飞书任务'),
+          h('p', { class: 'muted' }, '此处仅展示当前会话关联的任务，不混入工作区其他项目需求。你可以直接新建任务并绑定本会话，或切到工作区挑选已有任务绑定。'),
+          h('div', { class: 'session-empty-actions' }, [
+            creationLists().length > 0 && button('新建并绑定任务', () => openCreate({ bindCurrentSession: true }), { class: 'primary' }),
+            data.needsConfiguration && data.workspaceKey && data.workspaceKey !== GLOBAL && button('绑定工作区', () => openWorkspaceBind(data.workspaceKey, data.workspaceName), { class: 'primary' }),
+            button('查看工作区任务', switchToWorkspace),
+          ])));
+      main.replaceChildren(...banners.filter(Boolean), ...(sessionContent ? [sessionContent] : []));
+      return;
+    }
     main.replaceChildren(...banners.filter(Boolean), mode === 'board'
       ? h('div', { class: 'board' }, Object.entries(groups).map(([status, items]) => column(status, items)))
       : h('div', { class: 'aux' }, [
@@ -276,7 +308,7 @@
     const key = task.profile + '|' + task.guid;
     if (toggling.has(key)) return;
     const nextCompleted = statusOf(task) !== 'done';
-    const workspace = scope === 'workspace' ? state.workspaceKey : '';
+    const workspace = (scope === 'workspace' || scope === 'session') ? state.workspaceKey : '';
     const target = {
       workspace,
       profile: task.profile,
@@ -426,7 +458,7 @@
   function creationLists() {
     const list = state?.tasklists || [];
     const mapping = state?.mapping;
-    if (scope === 'workspace') {
+    if (scope === 'workspace' || scope === 'session') {
       if (!mapping?.profile || !mapping.tasklistGuid || state?.needsConfiguration ||
         state.accounts?.some((a) => accountId(a) === mapping.profile && a.ok === false)) return [];
       return [list.find((t) => t.profile === mapping.profile && t.guid === mapping.tasklistGuid) || {
@@ -440,24 +472,32 @@
     return tasklistGuid ? OPEN : [];
   }
 
-  function openCreate() {
+  function openCreate({ bindCurrentSession = scope === 'session' } = {}) {
     const choices = creationLists();
     const picked = select([option('', '请选择项目清单'), ...choices.map((t, i) => option(String(i), accountName(t.profile) + ' / ' + t.name))], choices.length === 1 ? '0' : '', { required: true });
     const status = select([], 'todo', { name: 'status', required: true });
     const change = () => {
       status.replaceChildren(...openGroups(choices[picked.value === '' ? -1 : Number(picked.value)]?.guid).map((s) => option(s, LABELS[s])));
-      status.value = 'todo';
+      status.value = bindCurrentSession ? 'doing' : 'todo';
     };
     picked.addEventListener('change', change);
     change();
     const idempotencyKey = crypto.randomUUID();
-    const workspace = scope === 'workspace' ? state.workspaceKey : (state.currentWorkspace || GLOBAL);
-    showDialog('新建飞书任务', operation('创建任务', (f) => {
+    const workspace = (scope === 'workspace' || scope === 'session') ? state.workspaceKey : (state.currentWorkspace || GLOBAL);
+    const bindCheck = conversationId ? h('label', { class: 'check-field' },
+      h('input', { type: 'checkbox', name: 'bindSession', checked: Boolean(bindCurrentSession) }),
+      h('span', {}, '创建后同时绑定到当前会话')) : false;
+    showDialog('新建飞书任务', operation('创建任务', async (f) => {
       const list = choices[Number(picked.value)];
-      return write('/api/feishu/create', { workspace, profile: list.profile, tasklistGuid: list.guid,
+      const created = await write('/api/feishu/create', { workspace, profile: list.profile, tasklistGuid: list.guid,
         status: f.get('status'), title: f.get('title'), description: f.get('description'), idempotencyKey });
+      if (conversationId && f.get('bindSession') && created?.task?.guid) {
+        await write('/api/feishu/bind-session', { workspace, profile: list.profile, guid: created.task.guid, tasklistGuid: list.guid, conversationId });
+      }
+      return created;
     }, finish('飞书任务已创建'), [field('标题', h('input', { name: 'title', maxlength: 300, required: true, autofocus: true })),
       field('描述', h('textarea', { name: 'description', maxlength: 10000, rows: 4 })), field('项目清单', picked), field('加入分组', status),
+      bindCheck,
       h('p', { class: 'muted' }, '新任务默认指派给所选飞书账号本人。')]));
   }
 
@@ -475,7 +515,7 @@
   }
 
   async function openTask(card) {
-    const workspace = scope === 'workspace' ? state.workspaceKey : '';
+    const workspace = (scope === 'workspace' || scope === 'session') ? state.workspaceKey : '';
     const target = { workspace, profile: card.profile, guid: card.guid, ...(card.tasklistGuid ? { tasklistGuid: card.tasklistGuid } : {}) };
     const body = showDialog(card.title || '飞书任务', h('p', { role: 'status' }, '正在读取任务详情…'));
     try {
@@ -570,7 +610,7 @@
       const next = Array.isArray(uris) ? uris : [];
       if (next.join('\n') === hostWorkspaces.join('\n')) return;
       hostWorkspaces = next;
-      if (scope === 'workspace' && !selectedWorkspace) load({ reset: true });
+      if ((scope === 'workspace' || scope === 'session') && !selectedWorkspace) load({ reset: true });
     });
     await load();
     document.addEventListener('visibilitychange', () => { if (!document.hidden) load({ silent: true }); });

@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { Script } from 'node:vm';
 import { createKanbanServer } from '../sidecars/board/main.mjs';
 import * as conv from '../sidecars/board/conversations.mjs';
-import { readBindings } from '../lib/bindings.mjs';
+import { bindSession, readBindings } from '../lib/bindings.mjs';
+import { readFeishuCache, writeFeishuCache } from '../lib/feishu.mjs';
 
 const TOKEN = 'isolated-test-token';
 const CONV_A = 'aaaaaaaa-1111-2222-3333-444444444444';
@@ -29,6 +30,7 @@ const tasks = new Map([
 ].map((task) => [task.guid, task]));
 const list = { guid: LIST, name: '星图 · 发布节奏' };
 const calls = [];
+let sessionGetFailure;
 function runFile(_binary, args, options, callback) {
   assert.ok(!options.shell);
   calls.push(args);
@@ -50,7 +52,18 @@ function runFile(_binary, args, options, callback) {
     case 'tasklists tasks': data = page([...tasks.values()]); break;
     case 'sections list': data = page(sections); break;
     case 'sections tasks': data = page([...tasks.values()].filter((row) => row.tasklists[0].section_guid === params.section_guid)); break;
-    case 'tasks get': data = { task }; break;
+    case 'tasks get':
+      if (profile === 'mock-beta' && params.task_guid === 'mock-done' && sessionGetFailure) {
+        return callback(new Error('raw CLI error'), '', JSON.stringify({ ok: false, identity: 'user',
+          error: { type: sessionGetFailure, message: 'PRIVATE_CLI_DETAIL' } }));
+      }
+      if (profile === 'mock-beta' && params.task_guid === 'mock-done') {
+        data = { task: { ...task, summary: '远端其他项目任务', tasklists: [
+          { tasklist_guid: 'primary-beta', section_guid: 'primary-open' },
+          { tasklist_guid: 'bound-beta', section_guid: 'bound-review' },
+        ] } };
+      } else data = { task };
+      break;
     case 'tasks patch': Object.assign(task, JSON.parse(flag('--data')).task); data = { task }; break;
     case '+create': {
       assert.equal(flag('--assignee'), 'ou_mock');
@@ -179,6 +192,84 @@ test('explicit binding, send and unlink use the selected session; send failures 
   assert.equal(response.status, 502);
   assert.equal((await response.json()).errorCode, 'SEND_UNCONFIRMED');
   assert.equal(readBindings(opts).sessions[CONV_B].taskGuid, target.guid);
+});
+
+test('session scope without a binding or conversation only reads account metadata', async () => {
+  const initial = calls.length;
+  await bindSession(CONV_B, null, opts);
+  for (const conversationId of [CONV_B, '', 'invalid/id']) {
+    const data = await state({ scope: 'session', conversationId, workspace: WS });
+    assert.equal(data.scope, 'session');
+    assert.equal(data.sessionBinding, null);
+    assert.deepEqual(data.tasks, []);
+    assert.equal(data.total, 0);
+    assert.equal(data.currentConversation?.id ?? null, conversationId === CONV_B ? CONV_B : null);
+    assert.ok(data.accounts.some(account => account.id === PROFILE));
+  }
+  assert.ok(calls.slice(initial).every(args => args[0] === 'profile' && args[1] === 'list'));
+  assert.equal((await state({ scope: 'all', conversationId: CONV_A })).sessionBinding.taskGuid, 'mock-backlog');
+});
+
+test('session scope projects exactly its bound profile/list and refreshes only the bound task', async () => {
+  const snapshot = readFeishuCache(opts);
+  const profile = 'mock-beta';
+  const taskGuid = 'mock-done';
+  const tasklistGuid = 'bound-beta';
+  const binding = { profile, taskGuid, tasklistGuid, workspaceKey: '/mock/other-project', title: '旧绑定标题' };
+  await bindSession(CONV_B, binding, opts);
+  writeFeishuCache({ ...snapshot, fetchedAt: Date.now(), tasklists: [...snapshot.tasklists,
+    { profile, guid: tasklistGuid, name: '绑定项目', sections: [{ guid: 'bound-review', name: '待验收' }] }], tasks: [...snapshot.tasks,
+    { guid: taskGuid, profile, title: '缓存已完成任务', completed: true, tasklistGuid: 'primary-beta',
+      tasklistGuids: ['primary-beta', tasklistGuid], tasklistSections: [{ tasklistGuid, sectionGuid: 'bound-review' }] }],
+  }, opts);
+  const fields = { scope: 'session', conversationId: CONV_B, workspace: WS, profile: PROFILE };
+  const start = calls.length;
+  const data = await state(fields);
+  assert.equal(calls.length, start, 'cache hit does not read any Feishu task or list');
+  assert.equal(data.sessionBinding.taskGuid, taskGuid);
+  assert.equal(data.sessionBinding.profile, profile);
+  assert.equal(data.profile, PROFILE, 'workspace metadata is separate from the task tenant');
+  assert.equal(data.total, 1);
+  assert.equal(data.fromCache, true);
+  assert.deepEqual(data.tasks.map(task => [task.profile, task.guid, task.title, task.tasklistGuid, task.sectionGuid, task.kanbanStatus]),
+    [[profile, taskGuid, '缓存已完成任务', tasklistGuid, 'bound-review', 'done']]);
+  assert.equal(data.tasks[0].tasklistName, '绑定项目');
+  assert.deepEqual(data.tasks[0].sessions.map(session => session.conversationId), [CONV_B]);
+
+  const assertTargeted = (offset, refresh = false) => {
+    const called = calls.slice(offset);
+    if (refresh) assert.deepEqual(called.shift(), ['profile', 'list']);
+    assert.deepEqual(called.map(args => args.slice(0, 3)), [['task', 'tasks', 'get']]);
+    assert.equal(called[0][called[0].indexOf('--profile') + 1], profile);
+    assert.equal(JSON.parse(called[0][called[0].indexOf('--params') + 1]).task_guid, taskGuid);
+  };
+  const refreshed = await ok('/api/feishu/refresh', fields);
+  assertTargeted(start, true);
+  assert.equal(refreshed.fromCache, false);
+  assert.equal(refreshed.tasks[0].title, '远端其他项目任务');
+  assert.equal(refreshed.tasks[0].kanbanStatus, 'done');
+  assert.equal(refreshed.tasks[0].tasklistGuid, tasklistGuid);
+
+  const beforeMiss = readFeishuCache(opts);
+  writeFeishuCache({ ...beforeMiss, tasks: beforeMiss.tasks.filter(task => task.profile !== profile) }, opts);
+  const miss = calls.length;
+  assert.equal((await state(fields)).tasks[0].title, '远端其他项目任务');
+  assertTargeted(miss);
+
+  try {
+    for (const [failure, errorCode] of [['authorization', 'CLI_AUTH'], ['not_found', 'CLI_FAILED']]) {
+      sessionGetFailure = failure;
+      const offset = calls.length;
+      const response = await req('/api/feishu/refresh', fields);
+      assert.equal(response.status, 502);
+      const payload = await response.json();
+      assert.equal(payload.errorCode, errorCode);
+      assert.equal(payload.tasks, undefined);
+      assert.doesNotMatch(JSON.stringify(payload), /PRIVATE_CLI_DETAIL|raw CLI error/);
+      assertTargeted(offset, true);
+    }
+  } finally { sessionGetFailure = undefined; }
+  assert.equal(readBindings(opts).sessions[CONV_B].taskGuid, taskGuid);
 });
 
 describe('conversation tracker', () => {

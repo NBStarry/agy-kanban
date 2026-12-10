@@ -82,6 +82,17 @@ textarea {resize: vertical}
 .aux {display: grid; gap: 10px}
 .aux-group summary::before {content: '▸'; color: var(--kb-muted)}
 .aux-group[open] summary::before {content: '▾'}
+.session-view {display: grid; gap: 10px}
+.session-view-head {display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-inline: 2px}
+.session-view-title {font-size: 13px; font-weight: 650; color: var(--kb-muted)}
+.session-switch {font-size: 12px; color: var(--kb-primary); min-height: auto; padding: 2px 4px}
+.session-stack {padding: 0}
+.session-empty {background: var(--kb-panel); border: 1px dashed var(--kb-line); border-radius: 12px; padding: 20px 16px; display: grid; gap: 8px; text-align: center; justify-items: center}
+.session-empty h3 {font-size: 15px; font-weight: 650}
+.session-empty p {max-width: 420px}
+.session-empty-actions {display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 6px}
+.check-field {display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--kb-ink); cursor: pointer}
+.check-field input {width: 16px; height: 16px; min-height: auto; padding: 0; margin: 0; accent-color: var(--kb-primary)}
 .card {background: var(--kb-panel); border: 1px solid var(--kb-line); border-radius: 9px; min-width: 0; box-shadow: 0 2px 3px #14264609; padding: 6px 12px 12px}
 .card-title, .text-button {padding-inline: 0; border-color: transparent; background: transparent; text-align: start; overflow-wrap: anywhere}
 .card-title {font-size: 14px; font-weight: 680; width: 100%; min-height: auto; padding: 2px 0}
