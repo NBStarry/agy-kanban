@@ -1,6 +1,6 @@
 {
   "name": "agy-kanban",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Cross-conversation requirement kanban for Antigravity 2.0: board sidecar, MCP intent tools and resume-brief hooks.",
   "private": true,
   "type": "module",

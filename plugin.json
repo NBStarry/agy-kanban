@@ -1,13 +1,13 @@
 {
   "name": "agy-kanban",
   "displayName": "需求看板 (Agy Kanban)",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "repository": "https://github.com/NBStarry/agy-kanban",
-  "description": "跨会话需求看板：自动延续“我们在做什么”。三列看板侧栏 + 当前聚焦面板、完整原话展开、AI 摘要、多账号飞书任务联动与会话简报注入。",
+  "description": "跨会话需求看板：飞书任务唯一真源，按工作区路由飞书账号，原生分组直连及验收提醒。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "我们现在在做什么？给我看需求看板简报",
     "把刚才讨论的需求登记到看板并开始推进",
-    "整理看板：清理久未更新和已完成的需求"
+    "查看本项目进行中和待验收的飞书任务"
   ]
 }

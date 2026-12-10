@@ -115,15 +115,6 @@ function safeIso(v) {
   return Number.isNaN(d.getTime()) ? '' : d.toISOString();
 }
 
-function isNewerTime(nextIso, prevIso) {
-  if (!nextIso) return false;
-  if (!prevIso) return true;
-  const nextMs = Date.parse(nextIso);
-  const prevMs = Date.parse(prevIso);
-  if (Number.isFinite(nextMs) && Number.isFinite(prevMs)) return nextMs > prevMs;
-  return nextIso !== prevIso;
-}
-
 function normalizeConversation(c) {
   if (!c || !isConversationId(c.id)) return null;
   const runState = RUN_STATES.has(c.state?.runState) ? c.state.runState : 'RUN_STATE_IDLE';
@@ -150,7 +141,6 @@ function normalizeConversation(c) {
  * @param {Function} [o.normalizeWorkspaceKey]
  * @param {Function} [o.readActivity] async () => activity[]
  * @param {Function} [o.onChange] (reason) => void
- * @param {Function} [o.onPoll] ({ initial, changed, updateTimeAdvanced }) => void
  */
 export function createConversationTracker({
   lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS,
@@ -160,7 +150,6 @@ export function createConversationTracker({
   normalizeWorkspaceKey = (v) => String(v || ''),
   readActivity = async () => [],
   onChange = () => {},
-  onPoll = () => {},
   pollMs = 4000,
   maxPollMs = 60000,
   pageSize = 60,
@@ -182,7 +171,6 @@ export function createConversationTracker({
   let timer = null;
   let currentDelay = pollMs;
   let stopped = true;
-  let initialPollDone = false;
 
   const bump = (reason) => {
     revision += 1;
@@ -251,7 +239,6 @@ export function createConversationTracker({
 
   async function poll() {
     let changed = false;
-    let updateTimeAdvanced = false;
     if (baseUrl && csrfToken) {
       try {
         const resp = await callConversationService({ baseUrl, csrfToken, method: 'ListConversations', body: { pageSize }, fetchImpl });
@@ -263,7 +250,6 @@ export function createConversationTracker({
           seen.add(c.id);
           const prev = conversations.get(c.id);
           if (!prev || prev.runState !== c.runState || prev.title !== c.title || prev.summary !== c.summary || prev.updateTime !== c.updateTime) changed = true;
-          if (!prev || isNewerTime(c.updateTime, prev.updateTime)) updateTimeAdvanced = true;
           conversations.set(c.id, c);
           requestWorkspace(c.id);
         }
@@ -280,14 +266,8 @@ export function createConversationTracker({
         currentDelay = Math.min(maxPollMs, Math.max(pollMs, currentDelay * 2));
       }
     }
-    if (await refreshActivity()) {
-      changed = true;
-      updateTimeAdvanced = true;
-    }
+    if (await refreshActivity()) changed = true;
     if (changed) bump('sessions');
-    const initial = !initialPollDone;
-    initialPollDone = true;
-    try { onPoll({ initial, changed, updateTimeAdvanced }); } catch { /* listener errors never break polling */ }
     return changed;
   }
 
@@ -366,27 +346,6 @@ export function createConversationTracker({
     return out;
   }
 
-  /** All top-level non-archived conversations formatted for transcript syncing. */
-  function listConversationsForSync() {
-    const ids = new Set([...conversations.keys(), ...activity.keys()]);
-    const out = [];
-    for (const id of ids) {
-      const v = get(id);
-      if (!v || v.parentConversationId) continue;
-      const c = conversations.get(id);
-      if (c?.archived) continue;
-      out.push({
-        id: v.id,
-        title: v.title || '',
-        summary: v.summary || '',
-        runState: v.runState || 'RUN_STATE_IDLE',
-        updateTime: v.updateTime || '',
-        workspaceKey: v.workspaceKey || '',
-      });
-    }
-    return out;
-  }
-
   function projectIdForWorkspace(workspaceKey) {
     if (!workspaceKey) return '';
     let best = '';
@@ -415,7 +374,6 @@ export function createConversationTracker({
     fetchOne,
     get,
     recent,
-    listConversationsForSync,
     describeMany,
     requestWorkspace,
     projectIdForWorkspace,

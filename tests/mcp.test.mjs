@@ -6,6 +6,9 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { appendActivity } from '../lib/activity.mjs';
+import { readBindings } from '../lib/bindings.mjs';
+import { runKanban } from '../lib/kanban.mjs';
+import { callTool } from '../scripts/kanban-mcp.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SERVER = path.join(ROOT, 'scripts', 'kanban-mcp.mjs');
@@ -48,296 +51,258 @@ function startServer(dataDir, { env = {}, args = ['--data', dataDir] } = {}) {
   return { child, request, notify, call, close, raw };
 }
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'agy-kanban-mcp-'));
+const ROUTED = '/Users/hanzebei/Documents/AI_Projects/Project';
+const PREFIX_PROFILE = 'cli_aa8b0bc29a781cd4';
+const GUID = 'b3b69b14-c727-4403-be31-aa5ef14d3b68';
+const OTHER = 'ffd77f6e-59a2-4a15-b5aa-c9f1274dfe09';
+const LINK = 'https://applink.feishu.cn/client/todo/task?guid=' + GUID;
+const LIST = 'list-one';
+const ROLE_NAMES = { todo: '待办', doing: '进行中', blocked: '阻塞', review: '待验收' };
 
-test('MCP handshake, tools/list and protocol errors', async () => {
-  const server = startServer(tmp());
+function fixture(t, { existing = true, deny = null, defaultSectionName = ROLE_NAMES.todo } = {}) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-kanban-mcp-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const calls = [];
+  const comments = [];
+  const tenantRows = [{ name: PREFIX_PROFILE, user: 'Project User' }, { name: 'other-tenant', user: 'Other User' }];
+  const sections = [{ guid: 'sec-todo', name: defaultSectionName, is_default: true }];
+  const tasklist = { guid: LIST, name: 'pRoJeCt' };
+  let hasList = existing;
+  let own;
+  const other = { guid: OTHER, summary: '同事的需求', completed_at: '0', tasklists: [{ tasklist_guid: LIST, section_guid: 'sec-todo' }] };
+  const flag = (argv, key) => argv.includes(key) ? argv[argv.indexOf(key) + 1] : undefined;
+  const page = items => ({ items, has_more: false });
+  const opts = { dataDir, runFile(_bin, argv, options, cb) {
+    assert.ok(options.env.LARKSUITE_CLI_NO_UPDATE_NOTIFIER);
+    calls.push(argv);
+    const profile = flag(argv, '--profile');
+    const key = argv.slice(0, argv[1]?.startsWith('+') ? 2 : 3).join(' ');
+    const params = JSON.parse(flag(argv, '--params') || '{}');
+    const data = JSON.parse(flag(argv, '--data') || '{}');
+    const guid = flag(argv, '--task-id') || params.task_guid;
+    const row = guid === GUID ? own : guid === OTHER ? other : null;
+    const reply = payload => cb(null, JSON.stringify(payload), '');
+    const ok = payload => reply({ ok: true, identity: 'user', data: payload });
+    if (key === 'profile list') return reply(tenantRows);
+    assert.ok(tenantRows.some(row => row.name === profile), 'every Feishu call explicitly selects a profile');
+    if (key === 'auth status --json') return reply({ identities: { user: { openId: 'ou_fixture' } } });
+    assert.equal(flag(argv, '--as'), 'user');
+    if (profile === deny) return cb(null, JSON.stringify({ ok: false, error: { type: 'authorization', message: 'never expose fixture token' } }), '');
+    const tasks = profile === PREFIX_PROFILE && hasList ? [other, own].filter(Boolean) : [];
+    switch (key) {
+      case 'task tasks list': return ok(page(own && profile === PREFIX_PROFILE && (params.completed === undefined || params.completed === Boolean(Number(own.completed_at))) ? [own] : []));
+      case 'task tasklists list': return ok(page(profile === PREFIX_PROFILE && hasList ? [tasklist] : []));
+      case 'task tasklists get': assert.equal(params.tasklist_guid, LIST); return ok({ tasklist });
+      case 'task +tasklist-create': case 'task tasklists create':
+        hasList = true;
+        tasklist.name = data.name || flag(argv, '--name');
+        return ok({ tasklist });
+      case 'task tasklists tasks': return ok(page(tasks));
+      case 'task sections list': return ok(page(sections));
+      case 'task sections tasks': return ok(page(tasks.filter(t => t.tasklists[0].section_guid === params.section_guid)));
+      case 'task sections create': {
+        const role = Object.keys(ROLE_NAMES).find(key => ROLE_NAMES[key] === data.name);
+        const section = { guid: 'sec-' + role, name: data.name };
+        sections.push(section);
+        return ok({ section });
+      }
+      case 'task tasks get': assert.ok(row); return ok({ task: row });
+      case 'task +create':
+        assert.equal(flag(argv, '--assignee'), 'ou_fixture');
+        assert.ok(flag(argv, '--idempotency-key'));
+        assert.equal(flag(argv, '--tasklist-id'), LIST);
+        own ||= { guid: GUID, summary: flag(argv, '--summary'), description: flag(argv, '--description') || '', url: LINK,
+          completed_at: '0', tasklists: [{ tasklist_guid: LIST, section_guid: 'sec-todo' }] };
+        return ok({ task: own });
+      case 'task +tasklist-task-add':
+        assert.equal(flag(argv, '--tasklist-id'), LIST);
+        row.tasklists[0].section_guid = flag(argv, '--section-guid');
+        return ok({ success_count: 1 });
+      case 'task tasks patch': Object.assign(row, data.task); return ok({ task: row });
+      case 'task +complete': case 'task +reopen':
+        row.completed_at = key === 'task +complete' ? String(Date.now()) : '0';
+        return ok({ status: row.completed_at === '0' ? 'todo' : 'done' });
+      case 'task +comment': comments.push(flag(argv, '--content')); return ok({ comment_id: comments.length });
+      default: throw new Error('Unexpected mock command: ' + key);
+    }
+  } };
+  const call = async (action, args = {}, fail) => {
+    const result = await callTool('kanban_' + action, args, opts);
+    const payload = result.content[0].text;
+    if (fail) {
+      assert.equal(result.isError, true, action + ': ' + payload);
+      assert.match(payload, fail);
+      return payload;
+    }
+    assert.notEqual(result.isError, true, action + ': ' + payload);
+    return action === 'brief' ? payload : JSON.parse(payload);
+  };
+  return { opts, calls, comments, call };
+}
+
+test('stdio MCP handshake, listed tools, notifications and Content-Length framing', { timeout: 5000 }, async t => {
+  const { opts } = fixture(t);
+  const server = startServer(opts.dataDir);
   try {
-    const init = await server.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '0' } });
+    const init = await server.request('initialize', { protocolVersion: '2025-03-26' });
     assert.equal(init.result.protocolVersion, '2025-03-26');
     assert.equal(init.result.serverInfo.name, 'agy-kanban');
     assert.ok(init.result.capabilities.tools);
     server.notify('notifications/initialized', {});
     assert.deepEqual((await server.request('ping')).result, {});
-    const { result } = await server.request('tools/list', {});
-    const names = result.tools.map(tool => tool.name).sort();
-    assert.deepEqual(names, [
-      'kanban_add', 'kanban_archive', 'kanban_block', 'kanban_brief', 'kanban_complete',
-      'kanban_feishu_tasks', 'kanban_get', 'kanban_link_feishu', 'kanban_link_session',
-      'kanban_list', 'kanban_note', 'kanban_review', 'kanban_start', 'kanban_update',
+    assert.deepEqual((await server.request('tools/list')).result.tools.map(t => t.name).sort(), [
+      'kanban_add', 'kanban_bind_session', 'kanban_block', 'kanban_brief', 'kanban_complete', 'kanban_feishu_tasks', 'kanban_get',
+      'kanban_list', 'kanban_note', 'kanban_reopen', 'kanban_review', 'kanban_start', 'kanban_update', 'kanban_workspace_config',
     ]);
-    for (const tool of result.tools) {
-      assert.equal(tool.inputSchema.type, 'object');
-      assert.ok(tool.description.length > 10);
-    }
     assert.equal((await server.request('nope/method')).error.code, -32601);
-    assert.deepEqual((await server.request('resources/list')).result, { resources: [] });
-    const unknown = await server.call('kanban_nope');
-    assert.equal(unknown.isError, true);
+    assert.equal((await server.call('kanban_archive')).isError, true);
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'ping' });
+    const framed = new Promise(resolve => server.child.stdout.once('data', resolve));
+    server.child.stdin.write('Content-Length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body);
+    assert.match(await framed, /^Content-Length: \d+\r\n\r\n.*"id":77/);
   } finally { await server.close(); }
 });
 
-test('all 12 intent tools over stdio, compact outputs', async () => {
-  const dataDir = tmp();
-  const server = startServer(dataDir);
-  try {
-    await server.request('initialize', { protocolVersion: '2025-06-18' });
-
-    const added = await server.call('kanban_add', { title: '登录页面', description: '支持 OAuth', priority: 'p1', tags: ['auth'], acceptanceCriteria: ['能登录', '错误提示'], workspace: WS, conversationId: 'conv-1' });
-    assert.equal(added.isError, false);
-    assert.equal(added.json.action, 'added');
-    assert.equal(added.json.item.id, 'REQ-001');
-    assert.equal(added.json.item.workspaceKey, WS);
-    assert.equal(added.json.item.criteria, '0/2');
-    assert.equal(added.json.item.progress, undefined, 'compact output has no progress log');
-
-    const again = await server.call('kanban_add', { title: '登录页面', workspace: WS });
-    assert.equal(again.json.duplicate, true);
-    assert.equal(again.json.item.id, 'REQ-001');
-
-    const second = await server.call('kanban_add', { title: '导出报表', workspace: WS, start: true, nextStep: '设计 CSV 格式', conversationId: 'conv-2' });
-    assert.equal(second.json.item.status, 'doing');
-
-    const started = await server.call('kanban_start', { id: '1', nextStep: '写表单', note: '开工', conversationId: 'conv-1' });
-    assert.equal(started.json.item.status, 'doing');
-    assert.equal(started.json.wipCount, 2);
-
-    const noted = await server.call('kanban_note', { id: 'REQ-001', note: '表单完成', nextStep: '接 API', acceptanceCriteriaUpdates: [{ index: 0, done: true }], addFiles: ['/src/login.tsx'], conversationId: 'conv-1' });
-    assert.equal(noted.json.item.criteria, '1/2');
-    assert.equal(noted.json.item.nextStep, '接 API');
-    assert.equal(noted.json.item.last, '表单完成');
-
-    const blocked = await server.call('kanban_block', { id: 'REQ-002', blocker: '等产品确认字段' });
-    assert.equal(blocked.json.item.status, 'blocked');
-    assert.equal(blocked.json.item.blocker, '等产品确认字段');
-    const missingBlocker = await server.call('kanban_block', { id: 'REQ-002' });
-    assert.equal(missingBlocker.isError, true);
-    assert.match(missingBlocker.text, /^invalid:/);
-
-    const review = await server.call('kanban_review', { id: 'REQ-001', note: '自测通过' });
-    assert.equal(review.json.item.status, 'review');
-
-    const updated = await server.call('kanban_update', { id: 'REQ-002', priority: 'p0', tags: ['report', 'csv'] });
-    assert.equal(updated.json.item.priority, 'p0');
-    assert.deepEqual(updated.json.item.tags, ['report', 'csv']);
-
-    const linked = await server.call('kanban_link_session', { id: 'REQ-002', conversationId: 'conv-9', title: '另一个会话', role: 'primary' });
-    assert.ok(linked.json.sessions.includes('conv-9(主)'));
-    const unlinked = await server.call('kanban_link_session', { id: 'REQ-002', conversationId: 'conv-9', unlink: true });
-    assert.ok(!unlinked.json.sessions.some(entry => entry.startsWith('conv-9')));
-
-    const brief = await server.call('kanban_brief', { workspace: WS, conversationId: 'conv-1' });
-    assert.match(brief.text, /需求看板 · proj/);
-    assert.match(brief.text, /等产品确认字段/);
-    assert.match(brief.text, /本会话关联：REQ-001/);
-    assert.match(brief.text, /sidecar:\/\/agy-kanban\/board\//);
-
-    const list = await server.call('kanban_list', { workspace: WS });
-    assert.match(list.text, /共 2 条/);
-    assert.match(list.text, /REQ-001 \[P1\]\[待验收\] 登录页面/);
-    const filtered = await server.call('kanban_list', { workspace: WS, status: 'blocked' });
-    assert.match(filtered.text, /共 1 条/);
-    const all = await server.call('kanban_list', { allWorkspaces: true, query: '登录' });
-    assert.match(all.text, /@proj/);
-
-    const got = await server.call('kanban_get', { id: 'req-1', progressLimit: 2 });
-    assert.equal(got.json.id, 'REQ-001');
-    assert.equal(got.json.progress.length, 2);
-    assert.ok(got.json.progressOmitted >= 1);
-    assert.deepEqual(got.json.relatedFiles, ['/src/login.tsx']);
-    const missing = await server.call('kanban_get', { id: 'REQ-404' });
-    assert.equal(missing.isError, true);
-    assert.match(missing.text, /^not_found:/);
-
-    const done = await server.call('kanban_complete', { id: 'REQ-001', checkAllCriteria: true, note: '用户验收通过' });
-    assert.equal(done.json.item.status, 'done');
-    assert.equal(done.json.item.criteria, '2/2');
-
-    const archived = await server.call('kanban_archive', { workspace: WS });
-    assert.deepEqual(archived.json.archivedIds, ['REQ-001']);
-    const single = await server.call('kanban_archive', { id: 'REQ-002' });
-    assert.deepEqual(single.json.archivedIds, ['REQ-002']);
-
-    const onDisk = JSON.parse(fs.readFileSync(path.join(dataDir, 'store.json'), 'utf8'));
-    assert.equal(onDisk.items.length, 2);
-    assert.ok(onDisk.items.every(item => item.status === 'archived'));
-    assert.ok(onDisk.items[0].progress.some(entry => entry.author === 'agent'));
-  } finally { await server.close(); }
+test('workspace discovery requires no task writes and never guesses an unmatched tenant', async t => {
+  const { opts, calls, call } = fixture(t);
+  await appendActivity({ event: 'SessionStart', conversationId: 'routed', workspacePaths: [ROUTED] }, opts);
+  const brief = await call('brief', { conversationId: 'routed' });
+  assert.match(brief, /项目清单：pRoJeCt/);
+  assert.match(brief, /同事的需求/);
+  assert.ok(brief.includes('sidecar://agy-kanban/board/'));
+  assert.equal(Object.keys(readBindings(opts).workspaces).length, 0);
+  assert.equal(calls.every(argv => !argv[1]?.startsWith('+') && argv[2] !== 'create'), true);
+  calls.length = 0;
+  const unconfigured = await call('brief', { conversationId: 'someone-else', refresh: true });
+  assert.match(unconfigured, /kanban_workspace_config/);
+  assert.match(unconfigured, /Other User/);
+  assert.deepEqual(calls, [['profile', 'list']]);
+  await call('add', { title: 'unconfigured', workspace: WS, profile: PREFIX_PROFILE }, /^workspace_unconfigured:/);
+  await call('get', { guid: GUID, workspace: WS }, /^workspace_unconfigured:/);
+  await call('get', { conversationId: 'someone-else' }, /^task_unbound:/);
+  assert.deepEqual(calls, [['profile', 'list']]);
 });
 
-test('workspace and conversation fallbacks', async () => {
-  const dataDir = tmp();
-  await appendActivity({ event: 'SessionStart', conversationId: 'conv-hook', workspacePaths: ['/tmp/from-hook'] }, { dataDir });
-  const server = startServer('', { args: [`--data=${dataDir}`], env: { ANTIGRAVITY_CONVERSATION_ID: 'conv-env' } });
-  try {
-    await server.request('initialize', {});
-    const viaConversation = await server.call('kanban_add', { title: 'from conversation', conversationId: 'conv-hook' });
-    assert.equal(viaConversation.json.item.workspaceKey, '/tmp/from-hook');
-    const viaEnv = await server.call('kanban_add', { title: 'env conversation', workspace: WS });
-    const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'store.json'), 'utf8')).items.find(item => item.id === viaEnv.json.item.id);
-    assert.equal(stored.sessions[0].conversationId, 'conv-env');
-    const viaRecent = await server.call('kanban_add', { title: 'latest activity', conversationId: 'conv-unknown' });
-    assert.equal(viaRecent.json.item.workspaceKey, '/tmp/from-hook', 'falls back to most recent activity');
-  } finally { await server.close(); }
+test('workspace_config, all MCP write intents, task links, account and compatibility reads', async t => {
+  const { opts, calls, call, comments } = fixture(t, { existing: false });
+  const init = await call('workspace_config', { workspace: WS, profile: PREFIX_PROFILE, tasklistName: 'Project', initialize: true });
+  assert.equal(init.mapping.tasklistGuid, LIST);
+  assert.deepEqual(Object.keys(init.mapping.sections).sort(), ['blocked', 'doing', 'review', 'todo']);
+  assert.equal((await call('workspace_config', { workspace: WS })).profile, PREFIX_PROFILE);
+  const newTask = await call('add', { title: 'OAuth 登录', workspace: WS, conversationId: 'conv-main', start: true, idempotencyKey: 'fixture-add' });
+  assert.equal(newTask.task.guid, GUID);
+  assert.equal(newTask.task.kanbanStatus, 'doing');
+  assert.equal(newTask.sessions[0].conversationId, 'conv-main');
+  assert.equal((await call('get', { conversationId: 'conv-main' })).task.guid, GUID);
+  assert.equal((await call('get', { guid: LINK, workspace: WS })).task.guid, GUID);
+  const detailLink = LINK.replace('/task?', '/detail?');
+  assert.equal((await call('get', { guid: detailLink, workspace: WS })).task.guid, GUID);
+  assert.equal((await call('get', { guid: detailLink.replace('applink.feishu.cn', 'applink.larksuite.com'), workspace: WS })).task.guid, GUID);
+  for (const guid of ['REQ-001', 't104121', 'https://applink.feishu.cn.evil.invalid/client/todo/task?guid=' + GUID,
+    detailLink + '&guid=' + OTHER, detailLink.replace('https://', 'https://evil@'), detailLink.replace('https:', 'http:'),
+    detailLink.replace('feishu.cn', 'feishu.cn:444'), LINK.replace('/task?', '/tasklist?')]) {
+    await call('get', { guid, workspace: WS }, /^invalid:/);
+  }
+  await call('get', { profile: 'other-tenant', conversationId: 'conv-main' }, /^invalid:/);
+  const note = await call('note', { conversationId: 'conv-main', note: '联调通过', nextStep: '写文档', title: 'OAuth 登录联调' });
+  assert.equal(note.task.title, 'OAuth 登录联调');
+  assert.match(comments[0], /联调通过.+下一步：写文档/s);
+  const blocked = await call('block', { conversationId: 'conv-main', blocker: '等待账号' });
+  assert.equal(blocked.task.kanbanStatus, 'blocked');
+  assert.match(comments[1], /阻塞原因：等待账号/);
+  const reopenedWork = await call('start', { guid: LINK, workspace: WS, conversationId: 'conv-takeover' });
+  assert.equal(reopenedWork.task.kanbanStatus, 'doing');
+  assert.deepEqual(reopenedWork.sessions.map(s => s.conversationId).sort(), ['conv-main', 'conv-takeover']);
+  const review = await call('review', { conversationId: 'conv-main' });
+  assert.equal(review.task.kanbanStatus, 'review');
+  const list = await call('list', { workspace: WS, tasklistGuid: LIST, statuses: ['review'], query: 'oauth' });
+  assert.deepEqual(list.tasks.map(t => t.guid), [GUID]);
+  await call('list', { allWorkspaces: true, tasklistGuid: LIST }, /^invalid:.*profile/);
+  assert.deepEqual((await call('list', { profile: PREFIX_PROFILE, tasklistGuid: LIST })).tasks.map(t => t.guid).sort(), [GUID, OTHER].sort());
+  for (const filter of [{ allWorkspaces: true }, { scope: 'account', profile: PREFIX_PROFILE }]) {
+    const before = calls.length;
+    const broad = await call('list', { ...filter, refresh: true });
+    assert.deepEqual(broad.tasks.map(t => t.guid), [GUID]);
+    const commands = calls.slice(before).map(argv => argv.slice(0, 3).join(' '));
+    assert.ok(commands.includes('task tasks list'));
+    assert.ok(commands.includes('task sections list'));
+    assert.ok(!commands.includes('task tasklists tasks') && !commands.includes('task sections tasks'));
+  }
+  assert.equal((await call('list', { profile: 'other-tenant' })).total, 0);
+  assert.equal((await call('update', { conversationId: 'conv-main', description: '新的验收说明' })).task.description, '新的验收说明');
+  assert.equal((await call('complete', { conversationId: 'conv-main' })).task.kanbanStatus, 'done');
+  await call('start', { conversationId: 'conv-main' }, /^invalid:.*重开/);
+  assert.equal((await call('reopen', { conversationId: 'conv-main' })).task.kanbanStatus, 'review');
+  const compat = await call('feishu_tasks', { status: 'todo', profile: PREFIX_PROFILE, query: 'oauth' });
+  assert.equal(compat.total, 1);
+  assert.deepEqual(compat.tasks[0].linkedCardIds, []);
+  assert.equal(compat.tasks[0].sessions.length, 2);
+  await call('bind_session', { conversationId: 'conv-main', profile: PREFIX_PROFILE, guid: OTHER });
+  await call('bind_session', { unlink: true, conversationId: 'conv-main', profile: PREFIX_PROFILE, guid: GUID }, /^binding_conflict:/);
+  await call('bind_session', { unlink: true, conversationId: 'conv-main', profile: PREFIX_PROFILE, guid: OTHER });
+  assert.equal(readBindings(opts).sessions['conv-main'], undefined);
+  assert.equal(fs.existsSync(path.join(opts.dataDir, 'store.json')), false);
+  assert.ok(calls.some(argv => argv.includes('fixture-add')));
 });
 
-test('unexpanded ${PLUGIN_DATA} falls back to env, ignores leaked foreign PLUGIN_DATA, and supports Content-Length framing', async () => {
-  const dataDir = path.join(tmp(), 'agy-kanban');
-  const server = startServer('', { args: ['--data', '${PLUGIN_DATA}'], env: { PLUGIN_DATA: dataDir } });
-  try {
-    const body = JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'tools/call', params: { name: 'kanban_add', arguments: { title: 'framed', workspace: WS } } });
-    server.child.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
-    await new Promise(resolve => {
-      const check = () => (server.raw.join('').includes('"id":77') ? resolve() : setTimeout(check, 20));
-      check();
-    });
-    const output = server.raw.join('');
-    assert.match(output, /^Content-Length: \d+\r\n\r\n/);
-    assert.ok(fs.existsSync(path.join(dataDir, 'store.json')));
-  } finally { server.child.kill(); }
-
-  const fakeApp = tmp();
-  const foreignDir = path.join(fakeApp, 'plugin_data', 'agy-powertools');
-  const leaked = startServer('', {
-    args: ['--data', '${PLUGIN_DATA}'],
-    env: { PLUGIN_DATA: foreignDir, ANTIGRAVITY_APP_DATA_DIR: fakeApp, ANTIGRAVITY_EXECUTABLE_DATA_DIR: '' },
-  });
-  try {
-    await leaked.request('initialize', {});
-    const added = await leaked.call('kanban_add', { title: 'isolated', workspace: WS });
-    assert.equal(added.isError, false);
-    assert.equal(fs.existsSync(foreignDir), false, 'must ignore foreign PLUGIN_DATA');
-    assert.ok(fs.existsSync(path.join(fakeApp, 'plugin_data', 'agy-kanban', 'store.json')));
-  } finally { await leaked.close(); }
+test('workspace_config finds an existing list by name without creating sections', async t => {
+  const { call, calls } = fixture(t);
+  const response = await call('workspace_config', { workspace: WS, profile: PREFIX_PROFILE, tasklistName: 'project' });
+  assert.equal(response.mapping.tasklistGuid, LIST);
+  assert.deepEqual(response.mapping.sections, { todo: 'sec-todo' });
+  await call('workspace_config', { workspace: WS, tasklistName: 'missing' }, /^tasklist_not_found:/);
+  assert.ok(calls.every(argv => !argv[1]?.startsWith('+') && argv[2] !== 'create'));
 });
 
-test('MCP exposes originalPrompt and promptsCount across kanban_add, kanban_get, kanban_list and kanban_brief', async () => {
-  const dataDir = tmp();
-  const server = startServer(dataDir);
-  try {
-    await server.request('initialize', { protocolVersion: '2025-06-18' });
-
-    const added = await server.call('kanban_add', {
-      title: '自动提取原话展示',
-      originalPrompt: '帮我把用户原话直接展示在看板卡片上',
-      workspace: WS,
-      conversationId: 'conv-prompt',
-      start: true,
-    });
-    assert.equal(added.isError, false);
-    assert.equal(added.json.item.originalPrompt, '帮我把用户原话直接展示在看板卡片上');
-    assert.equal(added.json.item.promptsCount, 0);
-
-    const got = await server.call('kanban_get', { id: added.json.item.id });
-    assert.equal(got.json.originalPrompt, '帮我把用户原话直接展示在看板卡片上');
-    assert.equal(got.json.promptsCount, 0);
-
-    const search = await server.call('kanban_list', { workspace: WS, query: '直接展示在看板卡片' });
-    assert.match(search.text, /REQ-001/);
-  } finally { await server.close(); }
+test('an existing list with only a default group gets new groups on first move', async t => {
+  const { call, calls } = fixture(t, { defaultSectionName: '默认分组' });
+  await call('workspace_config', { workspace: WS, profile: PREFIX_PROFILE, tasklistGuid: LIST });
+  const args = { workspace: WS, guid: OTHER };
+  assert.equal((await call('start', args)).task.sectionGuid, 'sec-doing');
+  assert.equal((await call('review', args)).task.sectionGuid, 'sec-review');
+  await call('review', args); // Subsequent moves into the same group must not recreate it.
+  assert.equal((await call('note', { ...args, status: 'todo' })).task.sectionGuid, 'sec-todo');
+  const changeCalls = calls.filter(argv => argv[1] === '+tasklist-task-add' || argv[1] === 'sections' && argv[2] === 'create');
+  assert.deepEqual(changeCalls.map(argv => argv[1] === 'sections'
+    ? JSON.parse(argv[argv.indexOf('--data') + 1]).name : argv[argv.indexOf('--section-guid') + 1]),
+  ['进行中', 'sec-doing', '待验收', 'sec-review', 'sec-todo']);
 });
 
-test('MCP supports aiSummary (summarySource=ai), kanban_feishu_tasks (cached offline) and kanban_link_feishu', async () => {
-  const dataDir = tmp();
-  // Seed a fresh public Feishu cache so tests stay 100% offline with zero live CLI calls
-  fs.writeFileSync(path.join(dataDir, 'feishu-cache.json'), JSON.stringify({
-    fetchedAt: Date.now(),
-    statusScope: 'all',
-    profileScope: 'all',
-    accounts: [
-      { id: 'team-work', label: 'Alice · team-work', user: 'Alice', brand: 'feishu', ok: true, count: 2, todoCount: 1, doneCount: 1, tasklistCount: 1 },
-      { id: 'expired-prof', label: 'Alice · expired-prof', user: 'Alice', brand: 'feishu', ok: false, errorCode: 'CLI_AUTH' },
-    ],
-    tasklists: [{ guid: 'tl-1', name: 'Team Tasks', profile: 'team-work', profileLabel: 'Alice · team-work' }],
-    tasks: [
-      {
-        key: 'team-work:f-101',
-        guid: 'f-101',
-        profile: 'team-work',
-        profileLabel: 'Alice · team-work',
-        title: 'DeviceX 控制器驱动联调',
-        url: 'https://applink.feishu.cn/client/todo/task?guid=f-101',
-        completed: false,
-        status: 'todo',
-        tasklistGuids: ['tl-1'],
-        tasklistGuid: 'tl-1',
-        tasklistName: 'Team Tasks',
-      },
-      {
-        key: 'team-work:f-102',
-        guid: 'f-102',
-        profile: 'team-work',
-        profileLabel: 'Alice · team-work',
-        title: '历史日志清理',
-        completed: true,
-        status: 'done',
-      },
-    ],
-    contextTasks: [],
-  }, null, 2));
+test('create and update send 10,000 description characters without truncation', async t => {
+  const { call, calls } = fixture(t);
+  await call('workspace_config', { workspace: WS, profile: PREFIX_PROFILE, tasklistGuid: LIST });
+  const description = '测'.repeat(10000);
+  const before = calls.length;
+  await call('add', { title: 'long', description: description + '!', workspace: WS }, /^invalid:.*10000/);
+  await call('update', { guid: OTHER, description: description + '!', workspace: WS }, /^invalid:.*10000/);
+  assert.equal(calls.length, before);
+  await call('add', { title: 'long', description, workspace: WS });
+  const created = calls.find(argv => argv[1] === '+create');
+  assert.equal(created[created.indexOf('--description') + 1], description);
+  await call('note', { guid: GUID, workspace: WS, description });
+  const patch = calls.find(argv => argv[1] === 'tasks' && argv[2] === 'patch');
+  assert.equal(JSON.parse(patch[patch.indexOf('--data') + 1]).task.description, description);
+});
 
-  const server = startServer(dataDir);
-  try {
-    await server.request('initialize', { protocolVersion: '2025-06-18' });
+test('shared service never uses a sidecar conversation as implicit binding intent', async t => {
+  const { opts } = fixture(t);
+  await runKanban('workspace_config', { workspace: WS, profile: PREFIX_PROFILE, tasklistGuid: LIST }, opts);
+  const { task } = await runKanban('add', { workspace: WS, title: 'sidecar', conversationId: 'focus' }, opts);
+  const args = { workspace: WS, guid: task.guid, conversationId: 'focus' };
+  const moved = await runKanban('move', { ...args, status: 'doing' }, opts);
+  assert.equal(moved.task.kanbanStatus, 'doing');
+  await runKanban('comment', { ...args, text: 'comment without binding' }, opts);
+  await runKanban('complete', args, opts);
+  await runKanban('reopen', args, opts);
+  assert.equal(readBindings(opts).sessions.focus, undefined);
+  await runKanban('bind_session', args, opts);
+  assert.equal(readBindings(opts).sessions.focus.taskGuid, task.guid);
+});
 
-    const added = await server.call('kanban_add', {
-      title: 'DeviceX 联调',
-      aiSummary: '完成 DeviceX 控制器驱动联调并验证重连逻辑',
-      workspace: WS,
-    });
-    assert.equal(added.isError, false);
-    assert.equal(added.json.item.aiSummary, '完成 DeviceX 控制器驱动联调并验证重连逻辑');
-    assert.equal(added.json.item.summarySource, 'ai');
-
-    const noted = await server.call('kanban_note', {
-      id: 'REQ-001',
-      aiSummary: '通过 note 更新的 AI 摘要',
-    });
-    assert.equal(noted.isError, false);
-    assert.equal(noted.json.item.aiSummary, '通过 note 更新的 AI 摘要');
-    assert.equal(noted.json.item.summarySource, 'ai');
-
-    const updated = await server.call('kanban_update', {
-      id: 'REQ-001',
-      aiSummary: '通过 update 精炼的 AI 摘要',
-    });
-    assert.equal(updated.isError, false);
-    assert.equal(updated.json.item.summarySource, 'ai');
-
-    // Explicit profile required when linking
-    const missingProf = await server.call('kanban_link_feishu', { id: 'REQ-001', guid: 'f-101' });
-    assert.equal(missingProf.isError, true);
-    assert.match(missingProf.text, /^invalid:/);
-
-    // Link enriches metadata from cache
-    const linked = await server.call('kanban_link_feishu', { id: 'REQ-001', guid: 'f-101', profile: 'team-work' });
-    assert.equal(linked.isError, false);
-    assert.equal(linked.json.action, 'linked_feishu');
-    assert.equal(linked.json.metadataFound, true);
-    assert.equal(linked.json.item.feishuTask.title, 'DeviceX 控制器驱动联调');
-    assert.equal(linked.json.item.feishuTask.tasklistName, 'Team Tasks');
-
-    // Read-only kanban_feishu_tasks shows accounts, authHint and linkedCardIds
-    const feishuAll = await server.call('kanban_feishu_tasks', { status: 'all' });
-    assert.equal(feishuAll.isError, false);
-    assert.equal(feishuAll.json.fromCache, true);
-    assert.equal(feishuAll.json.total, 2);
-    assert.equal(feishuAll.json.accounts.find(a => a.id === 'expired-prof').authHint, 'lark-cli auth login --profile expired-prof --domain task');
-    assert.deepEqual(feishuAll.json.tasks.find(t => t.guid === 'f-101').linkedCardIds, ['REQ-001']);
-
-    const feishuFiltered = await server.call('kanban_feishu_tasks', { status: 'todo', query: 'DeviceX' });
-    assert.equal(feishuFiltered.json.total, 1);
-
-    // kanban_list feishuLinked filter & badge
-    const listLinked = await server.call('kanban_list', { workspace: WS, feishuLinked: 'linked' });
-    assert.match(listLinked.text, /飞书:待办/);
-    const listUnlinked = await server.call('kanban_list', { workspace: WS, feishuLinked: 'unlinked' });
-    assert.match(listUnlinked.text, /没有匹配的需求/);
-
-    // Unlink
-    const unlinked = await server.call('kanban_link_feishu', { id: 'REQ-001', unlink: true });
-    assert.equal(unlinked.isError, false);
-    assert.equal(unlinked.json.action, 'unlinked_feishu');
-    assert.equal(unlinked.json.item.feishuTask, null);
-  } finally { await server.close(); }
+test('authorization failures never fall back to another profile or expose raw CLI text', async t => {
+  const { calls, call } = fixture(t, { deny: PREFIX_PROFILE });
+  const result = await call('brief', { workspace: ROUTED });
+  assert.match(result, /飞书账号未授权/);
+  assert.doesNotMatch(result, /fixture token|Other User/);
+  assert.ok(calls.every(argv => !argv.includes('other-tenant')));
 });

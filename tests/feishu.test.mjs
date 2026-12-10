@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getFeishuCachePath } from '../lib/paths.mjs';
+import { bindSession, readBindings } from '../lib/bindings.mjs';
 import {
   FEISHU_CACHE_TTL_MS,
   safeFeishuErrorCode,
@@ -15,6 +16,11 @@ import {
   suggestFeishuMatches,
   formatFeishuTaskDescription,
   createFeishuTask,
+  ensureProjectTasklist,
+  getFeishuTask,
+  moveFeishuTaskSection,
+  updateFeishuTask,
+  taskForTasklist,
   setFeishuTaskCompleted,
   commentFeishuTask,
 } from '../lib/feishu.mjs';
@@ -228,7 +234,7 @@ test('loadFeishuWorkspace handles multi-profile concurrency, pagination, tasklis
               parent_task_guid: 'g-parent',
               subtask_count: 0,
               reminders: [{ id: '1', relative_fire_minute: 30 }],
-              tasklists: [{ tasklist_guid: 'tl-core' }],
+              tasklists: [{ tasklist_guid: 'tl-core', section_guid: 's-doing' }],
               created_at: '1796000000000',
               updated_at: '1796100000000',
             }],
@@ -253,6 +259,14 @@ test('loadFeishuWorkspace handles multi-profile concurrency, pagination, tasklis
           has_more: false,
           items: [{ guid: 'tl-core', name: '核心研发' }],
         }), '');
+        return;
+      }
+
+      if (args[1] === 'sections' && args[2] === 'list' && profile === 'team-work') {
+        assert.equal(params.resource_type, 'tasklist');
+        assert.equal(params.resource_id, 'tl-core');
+        cb(null, okUser(params.page_token ? { has_more: false, items: [{ guid: 's-doing', name: '进行中' }] }
+          : { has_more: true, page_token: 'sections-page-2', items: [{ guid: 's-default', name: 'Default', is_default: true }] }), '');
         return;
       }
 
@@ -315,6 +329,11 @@ test('loadFeishuWorkspace handles multi-profile concurrency, pagination, tasklis
   assert.equal(child.allDay, true);
   assert.equal(child.hasReminder, true);
   assert.equal(child.contextOnly, false);
+  assert.equal(child.kanbanStatus, 'doing');
+  assert.deepEqual(child.tasklistSections, [{ tasklistGuid: 'tl-core', sectionGuid: 's-doing' }]);
+  assert.equal(ws.tasklists[0].sections.find(s => s.isDefault).role, 'todo');
+  assert.equal(teamAcc.sectionsPartial, false);
+  assert.equal(ws.accounts.find(a => a.id === 'personal').sectionsPartial, true);
 
   const done = ws.tasks.find(t => t.guid === 'g-done');
   assert.equal(done.completed, true);
@@ -565,85 +584,226 @@ test('formatFeishuTaskDescription follows standard task template and redacts sec
   assert.ok(!md.includes('mySuperSecretValue99'));
 });
 
-test('write helpers use verified lark-cli flags, require explicit profile, check ok && identity=user (mocked only)', async () => {
+test('write helpers enforce user and profile, default to own open ID, and patch only the same task/profile', async () => {
+  const opts = { dataDir: tmp() };
   const calls = [];
-  const mockRun = (_bin, args, _opts, cb) => {
+  const runFile = (_bin, args, execOpts, cb) => {
+    assert.equal(execOpts.shell, undefined);
     calls.push(args);
-    if (args[1] === '+create') {
-      return cb(null, okUser({ guid: 'new-guid-1', url: 'https://applink.feishu.cn/client/todo/task?guid=new-guid-1' }), '');
+    if (args[0] === 'auth') return cb(null, JSON.stringify({ identities: { user: { openId: 'ou_self' } } }), '');
+    if (args[1] === '+create') return cb(null, okUser({ guid: 'g-task', url: 'https://applink.feishu.cn/client/todo/task?guid=g-task' }), '');
+    if (args[1] === '+tasklist-task-add') return cb(null, okUser({ failed_count: 0 }), '');
+    if (args[1] === '+complete') return cb(null, okUser({ status: 'done' }), '');
+    if (args[1] === '+reopen') return cb(null, okUser({ status: 'todo' }), '');
+    if (args[1] === '+comment') return cb(null, okUser({ comment_id: 'cmt-77' }), '');
+    if (args[1] === 'tasks' && ['patch', 'get'].includes(args[2])) {
+      if (args[2] === 'patch') assert.deepEqual(JSON.parse(args[args.indexOf('--data') + 1]), { task: { summary: '新标题', description: '', due: { timestamp: '1796284800000', is_all_day: false } }, update_fields: ['summary', 'description', 'due'] });
+      return cb(null, okUser({ task: { guid: 'g-task', summary: '新标题', status: 'todo',
+        tasklists: [{ tasklist_guid: 'tl-1', section_guid: 's-doing' }], url: 'https://evil.example' } }), '');
     }
-    if (args[1] === '+complete') {
-      return cb(null, okUser({ status: 'done', completed_at: '1796284800000', already_completed: false }), '');
-    }
-    if (args[1] === '+reopen') {
-      return cb(null, okUser({ status: 'todo' }), '');
-    }
-    if (args[1] === '+comment') {
-      return cb(null, okUser({ comment_id: 'cmt-77' }), '');
-    }
-    return cb(new Error('unexpected'), '', '');
+    throw new Error('unexpected mock CLI command');
   };
+  writeFeishuCache({
+    fetchedAt: Date.now(), accounts: [{ id: 'team-work' }, { id: 'other' }],
+    tasklists: [{ guid: 'tl-1', name: 'Team', profile: 'team-work', sections: [
+      { guid: 's-default', name: '默认', isDefault: true }, { guid: 's-doing', name: '进行中' },
+    ] }],
+    tasks: [{ profile: 'other', guid: 'g-task', title: 'Foreign task stays unchanged' }],
+  }, opts);
+  await bindSession('conv-1', { profile: 'team-work', taskGuid: 'g-task', tasklistGuid: 'tl-1', workspaceKey: '/tmp/w' }, opts);
+  await bindSession('conv-2', { profile: 'other', taskGuid: 'g-task', tasklistGuid: 'tl-1', workspaceKey: '/tmp/w' }, opts);
+  const created = await createFeishuTask({ profile: 'team-work', summary: '实现飞书联动', description: 'Bearer abcdefghijklmnop1234',
+    tasklistGuid: 'tl-1', sectionGuid: 's-doing', kanbanStatus: 'doing', dueTimestamp: 1796284800000, idempotencyKey: 'request-1', runFile }, opts);
+  assert.equal(created.guid, 'g-task');
+  assert.equal(created.kanbanStatus, 'doing');
+  assert.equal(created.sectionGuid, 's-doing');
+  assert.deepEqual(calls[0], ['auth', 'status', '--json', '--profile', 'team-work']);
+  assert.deepEqual(calls[1], ['task', '+create', '--as', 'user', '--format', 'json', '--profile', 'team-work', '--summary', '实现飞书联动',
+    '--assignee', 'ou_self', '--idempotency-key', 'request-1', '--description', 'Bearer [已脱敏]', '--tasklist-id', 'tl-1', '--due', '1796284800000']);
+  assert.deepEqual(calls[2].slice(-6), ['--tasklist-id', 'tl-1', '--task-id', 'g-task', '--section-guid', 's-doing']);
+  assert.equal(readBindings(opts).sessions['conv-1'].kanbanStatus, 'doing');
 
-  const created = await createFeishuTask({
-    profile: 'team-work',
-    summary: '实现飞书联动',
-    description: '## 用户要求\n测试',
-    tasklistGuid: 'tl-1',
-    dueTimestamp: 1796284800000,
-    runFile: mockRun,
-  });
-  assert.deepEqual(created, {
-    guid: 'new-guid-1',
-    profile: 'team-work',
-    title: '实现飞书联动',
-    url: 'https://applink.feishu.cn/client/todo/task?guid=new-guid-1',
-    completed: false,
-    tasklistGuid: 'tl-1',
-    due: 1796284800000,
-  });
-  assert.deepEqual(calls[0], [
-    'task', '+create', '--as', 'user', '--format', 'json',
-    '--profile', 'team-work',
-    '--summary', '实现飞书联动',
-    '--description', '## 用户要求\n测试',
-    '--tasklist-id', 'tl-1',
-    '--due', '1796284800000',
-  ]);
+  const ref = { profile: 'team-work', guid: 'g-task', runFile };
+  assert.equal((await setFeishuTaskCompleted(ref, opts)).kanbanStatus, 'done');
+  assert.equal((await setFeishuTaskCompleted({ ...ref, completed: false }, opts)).kanbanStatus, 'doing');
+  const comment = await commentFeishuTask({ ...ref, content: '进展：Bearer abcdefghijklmnop1234' }, opts);
+  assert.equal(comment.commentId, 'cmt-77');
+  assert.equal((await updateFeishuTask({ ...ref, summary: '新标题', description: '', dueTimestamp: 1796284800000 }, opts)).title, '新标题');
+  const detail = await getFeishuTask(ref, opts);
+  assert.equal(detail.url, '');
+  assert.equal(detail.kanbanStatus, 'doing');
+  assert.equal(detail.recentComments[0].content, '进展：Bearer [已脱敏]');
+  assert.equal(readBindings(opts).sessions['conv-1'].title, '新标题');
+  assert.notEqual(readBindings(opts).sessions['conv-2'].title, '新标题');
+  assert.equal(readFeishuCache(opts).tasks.find(t => t.profile === 'other').title, 'Foreign task stays unchanged');
+  assert.ok(!fs.readFileSync(getFeishuCachePath(opts), 'utf8').includes('ou_self'));
 
-  const done = await setFeishuTaskCompleted({ profile: 'team-work', guid: 'new-guid-1', completed: true, runFile: mockRun });
-  assert.deepEqual(done, { guid: 'new-guid-1', profile: 'team-work', completed: true, status: 'done' });
-  assert.deepEqual(calls[1], ['task', '+complete', '--as', 'user', '--format', 'json', '--profile', 'team-work', '--task-id', 'new-guid-1']);
+  await assert.rejects(createFeishuTask({ summary: 'x', runFile }, opts), { code: 'INVALID_ACCOUNT' });
+  await assert.rejects(createFeishuTask({ profile: '--bad', summary: 'x', runFile }, opts), { code: 'INVALID_ACCOUNT' });
+  await assert.rejects(moveFeishuTaskSection({ ...ref, guid: 'g-one,g-two', tasklistGuid: 'tl-1', sectionGuid: 's-doing' }, opts), { code: 'invalid' });
+  await assert.rejects(createFeishuTask({ profile: 'team-work', summary: 'x', assignee: 'ou_self',
+    runFile: (_b, _a, _o, cb) => cb(null, JSON.stringify({ code: 0, data: { guid: 'g1' } }), '') }, opts), { code: 'CLI_FORMAT' });
+  await assert.rejects(commentFeishuTask({ ...ref, content: 'hi', runFile: (_b, _a, _o, cb) => cb(new Error('auth'), '',
+    JSON.stringify({ ok: false, error: { type: 'authentication', message: 'SECRET_TOKEN_XYZ' } })) }, opts),
+    err => err.code === 'CLI_AUTH' && !err.message.includes('SECRET_TOKEN_XYZ'));
+});
 
-  const reopened = await setFeishuTaskCompleted({ profile: 'team-work', guid: 'new-guid-1', completed: false, runFile: mockRun });
-  assert.deepEqual(reopened, { guid: 'new-guid-1', profile: 'team-work', completed: false, status: 'todo' });
-  assert.deepEqual(calls[2], ['task', '+reopen', '--as', 'user', '--format', 'json', '--profile', 'team-work', '--task-id', 'new-guid-1']);
+test('ensureProjectTasklist reuses matching names case-insensitively, creates missing native sections, and binds incrementally', async () => {
+  const opts = { dataDir: tmp() };
+  const tasklists = [{ guid: 'tl-1', name: 'Existing' }];
+  const sectionRows = new Map([['tl-1', [{ guid: 's-default', is_default: true, name: '默认' }, { guid: 's-doing', name: '进行中' }]]]);
+  const sectionCreates = [];
+  const runFile = (_bin, args, _opts, cb) => {
+    const params = args.includes('--params') ? JSON.parse(args[args.indexOf('--params') + 1]) : {};
+    const data = args.includes('--data') ? JSON.parse(args[args.indexOf('--data') + 1]) : {};
+    const ok = payload => cb(null, okUser(payload), '');
+    switch (args.slice(1, 3).join(' ')) {
+      case 'tasklists list': return ok({ items: tasklists, has_more: false });
+      case 'tasklists get': return ok({ tasklist: tasklists.find(t => t.guid === params.tasklist_guid) });
+      case '+tasklist-create --as': {
+        const tasklist = { guid: 'tl-new', name: args[args.indexOf('--name') + 1] };
+        tasklists.push(tasklist);
+        sectionRows.set(tasklist.guid, [{ guid: 's-new-default', is_default: true, name: '默认' }]);
+        return ok({ tasklist_guid: tasklist.guid });
+      }
+      case 'sections list': return ok({ has_more: false, items: sectionRows.get(params.resource_id) });
+      case 'sections create': {
+        assert.equal(data.resource_type, 'tasklist');
+        const section = { guid: 's-' + sectionCreates.length, name: data.name };
+        sectionCreates.push(data.name);
+        sectionRows.get(data.resource_id).push(section);
+        return ok({ section });
+      }
+      default: throw new Error('unexpected mock CLI command');
+    }
+  };
+  const base = { workspaceKey: '/tmp/example', profile: 'p', runFile };
+  const mapping = await ensureProjectTasklist({ ...base, tasklistName: 'eXISTING' }, opts);
+  assert.deepEqual(mapping, { profile: 'p', tasklistGuid: 'tl-1', tasklistName: 'Existing',
+    sections: { todo: 's-default', doing: 's-doing', blocked: 's-0', review: 's-1' } });
+  assert.deepEqual(sectionCreates, ['阻塞', '待验收']);
+  await ensureProjectTasklist(base, opts);
+  assert.equal(sectionCreates.length, 2);
+  const other = await ensureProjectTasklist({ ...base, workspaceKey: '/tmp/other', projectName: 'New' }, opts);
+  assert.equal(other.tasklistGuid, 'tl-new');
+  assert.equal(other.sections.todo, 's-new-default');
+  assert.equal(sectionCreates.length, 5);
+  assert.equal(readBindings(opts).workspaces['/tmp/example'].tasklistGuid, 'tl-1');
+  assert.equal(readBindings(opts).workspaces['/tmp/other'].tasklistGuid, 'tl-new');
+  assert.equal(readFeishuCache(opts).tasklists.find(t => t.guid === 'tl-1').sections.length, 4);
+});
 
-  const commented = await commentFeishuTask({ profile: 'team-work', guid: 'new-guid-1', content: '已完成离线单测', runFile: mockRun });
-  assert.deepEqual(commented, { ok: true, guid: 'new-guid-1', profile: 'team-work', commentId: 'cmt-77' });
-  assert.deepEqual(calls[3], ['task', '+comment', '--as', 'user', '--format', 'json', '--profile', 'team-work', '--task-id', 'new-guid-1', '--content', '已完成离线单测']);
+test('project workspace includes tasks assigned to other users; native section membership survives cache and projects per list', async () => {
+  const opts = { dataDir: tmp() };
+  const runFile = (_bin, args, _opts, cb) => {
+    const params = args.includes('--params') ? JSON.parse(args[args.indexOf('--params') + 1]) : {};
+    const remote = { guid: 'foreign', summary: 'User B task', completed_at: '0' };
+    const rows = items => cb(null, okUser({ items, has_more: false }), '');
+    if (args[0] === 'profile') return cb(null, JSON.stringify([{ name: 'p' }]), '');
+    switch (args.slice(1, 3).join(' ')) {
+      case 'tasks list': return rows([{ guid: 'mine', summary: 'Private task', status: 'todo' }]);
+      case 'tasklists get': return cb(null, okUser({ tasklist: { guid: params.tasklist_guid, name: 'Project' } }), '');
+      case 'tasklists tasks': return rows([remote]);
+      case 'sections list': return rows([{ guid: 's-review', name: '待验收' }]);
+      case 'sections tasks': return rows([remote]);
+      default: throw new Error('unexpected mock CLI command');
+    }
+  };
+  const query = { profile: 'p', tasklistGuid: 'tl', runFile };
+  const snapshot = await loadFeishuWorkspace(query, opts);
+  assert.deepEqual(snapshot.tasks.map(t => [t.guid, t.kanbanStatus]), [['foreign', 'review']]);
+  const cached = await loadFeishuWorkspace({ ...query, runFile: () => { throw Error('should use cache'); } }, opts);
+  assert.equal(cached.fromCache, true);
+  const task = cached.tasks[0];
+  assert.deepEqual(task.tasklistSections, [{ tasklistGuid: 'tl', sectionGuid: 's-review' }]);
+  const projected = taskForTasklist({ ...task, tasklistSections: [...task.tasklistSections, { tasklistGuid: 'alternate', sectionGuid: 's-blocked' }] },
+    { guid: 'alternate', name: 'Other', sections: [{ guid: 's-blocked', role: 'blocked' }] });
+  assert.equal(projected.kanbanStatus, 'blocked');
+});
 
-  // Missing or flag-like profile strictly rejected (never falls back!)
-  await assert.rejects(createFeishuTask({ summary: 'x', runFile: mockRun }), { code: 'INVALID_ACCOUNT' });
-  await assert.rejects(createFeishuTask({ profile: '--bad', summary: 'x', runFile: mockRun }), { code: 'INVALID_ACCOUNT' });
-  await assert.rejects(setFeishuTaskCompleted({ guid: 'g1', runFile: mockRun }), { code: 'INVALID_ACCOUNT' });
-  await assert.rejects(commentFeishuTask({ guid: 'g1', content: 'hi', runFile: mockRun }), { code: 'INVALID_ACCOUNT' });
+test('an in-flight stale workspace refresh cannot undo a confirmed completion', async () => {
+  const opts = { dataDir: tmp() };
+  const task = { guid: 't', summary: 'Task', status: 'todo' };
+  writeFeishuCache({ fetchedAt: Date.now(), accounts: [{ id: 'p' }], tasks: [{ profile: 'p', guid: 't', title: 'Task' }] }, opts);
+  let reply;
+  let started;
+  const waiting = new Promise(resolve => { started = resolve; });
+  const runFile = (_bin, args, _options, cb) => {
+    if (args[0] === 'profile') return cb(null, JSON.stringify([{ name: 'p' }]), '');
+    if (args[1] === '+complete') return cb(null, okUser({ status: 'done' }), '');
+    if (args[1] === 'tasks') {
+      reply = () => cb(null, okUser({ items: [task], has_more: false }), '');
+      started();
+      return;
+    }
+    return cb(null, okUser({ items: [], has_more: false }), '');
+  };
+  const work = loadFeishuWorkspace({ profile: 'p', force: true, runFile }, opts);
+  await waiting;
+  await setFeishuTaskCompleted({ profile: 'p', guid: 't', runFile }, opts);
+  reply();
+  assert.equal((await work).tasks[0].completed, true);
+  assert.equal(readFeishuCache(opts).tasks[0].completed, true);
+});
 
-  // Bot identity or legacy code:0 rejected
-  await assert.rejects(
-    createFeishuTask({
-      profile: 'team-work',
-      summary: 'x',
-      runFile: (_b, _a, _o, cb) => cb(null, JSON.stringify({ code: 0, data: { guid: 'g1' } }), ''),
-    }),
-    { code: 'CLI_FORMAT' },
-  );
-  await assert.rejects(
-    commentFeishuTask({
-      profile: 'team-work',
-      guid: 'g1',
-      content: 'hi',
-      runFile: (_b, _a, _o, cb) => cb(new Error('auth'), '', JSON.stringify({ ok: false, error: { type: 'authentication', message: 'SECRET_TOKEN_XYZ' } })),
-    }),
-    err => err.code === 'CLI_AUTH' && !err.message.includes('SECRET_TOKEN_XYZ'),
-  );
+test('project refresh preserves other lists and tenants without renewing broad coverage', async () => {
+  const opts = { dataDir: tmp() };
+  const fetchedAt = Date.now() - FEISHU_CACHE_TTL_MS - 1000;
+  const lists = [{ profile: 'p1', guid: 'a', name: 'Alpha' }, { profile: 'p1', guid: 'b', name: 'Beta' }, { profile: 'p2', guid: 'a', name: 'Other tenant' }];
+  writeFeishuCache({ fetchedAt, accounts: [{ id: 'p1' }, { id: 'p2' }], tasklists: lists, tasks: [
+    { profile: 'p1', guid: 'multi', tasklistGuids: ['a', 'b'], myTask: false, parentTaskGuid: 'parent' },
+    { profile: 'p1', guid: 'removed', tasklistGuids: ['a'], myTask: false },
+    { profile: 'p2', guid: 'new', tasklistGuids: ['a'], myTask: true },
+  ], contextTasks: [{ profile: 'p1', guid: 'parent' }] }, opts);
+  const runFile = (_bin, args, _options, cb) => {
+    if (args[0] === 'profile') return cb(null, JSON.stringify([{ name: 'p1' }, { name: 'p2' }]), '');
+    const profile = args[args.indexOf('--profile') + 1];
+    const params = JSON.parse(args[args.indexOf('--params') + 1]);
+    const rows = items => cb(null, okUser({ items, has_more: false }), '');
+    if (args[1] === 'tasks') return rows([]);
+    if (args[1] === 'sections') return rows([]);
+    if (args[2] === 'list') return rows(lists.filter(list => list.profile === profile));
+    if (args[2] === 'get') return cb(null, okUser({ tasklist: lists.find(list => list.profile === profile && list.guid === params.tasklist_guid) }), '');
+    if (args[2] === 'tasks') return rows(params.tasklist_guid === 'a' ? [{ guid: 'new', summary: 'New', completed_at: '0' }] : []);
+    throw Error('unexpected mock command');
+  };
+  const alpha = { profile: 'p1', tasklistGuid: 'a', runFile };
+  assert.deepEqual((await loadFeishuWorkspace(alpha, opts)).tasks.map(t => t.guid), ['new']);
+  const cache = readFeishuCache(opts);
+  assert.equal(cache.fetchedAt, fetchedAt);
+  assert.equal(cache.tasklists.length, 3);
+  assert.deepEqual(cache.tasks.find(t => t.guid === 'multi').tasklistGuids, ['b']);
+  assert.ok(cache.tasks.some(t => t.profile === 'p2' && t.guid === 'new'));
+  assert.ok(!cache.tasks.some(t => t.guid === 'removed'));
+  assert.deepEqual(cache.contextTasks.map(t => t.guid), ['parent']);
+  const offline = () => { throw Error('unexpected mock call'); };
+  assert.equal((await loadFeishuWorkspace({ ...alpha, runFile: offline }, opts)).fromCache, true);
+  assert.equal((await loadFeishuWorkspace({ ...alpha, tasklistGuid: 'b' }, opts)).fromCache, false);
+  const broad = await loadFeishuWorkspace({ profile: 'all', runFile }, opts);
+  assert.equal(broad.fromCache, false);
+  assert.deepEqual(broad.tasks, []);
+  assert.deepEqual((await loadFeishuWorkspace({ profile: 'all', runFile: offline }, opts)).tasks, []);
+  assert.deepEqual((await loadFeishuWorkspace({ ...alpha, runFile: offline }, opts)).tasks.map(t => t.guid), ['new']);
+});
+
+test('create and update pass through 10000-character descriptions and reject 10001 locally', async () => {
+  const opts = { dataDir: tmp() };
+  const description = '文'.repeat(10000);
+  let called = 0;
+  const runFile = (_bin, args, _options, cb) => {
+    called++;
+    if (args[1] === '+create') {
+      assert.equal(args[args.indexOf('--description') + 1], description);
+      return cb(null, okUser({ guid: 'task' }), '');
+    }
+    assert.equal(JSON.parse(args[args.indexOf('--data') + 1]).task.description, description);
+    return cb(null, okUser({ task: { guid: 'task', status: 'todo', summary: 'title', description } }), '');
+  };
+  const ref = { profile: 'p', guid: 'task', runFile };
+  const create = { ...ref, summary: 'title', assignee: 'ou_self' };
+  assert.equal((await createFeishuTask({ ...create, description }, opts)).description, description);
+  assert.equal((await updateFeishuTask({ ...ref, description }, opts)).description, description);
+  await assert.rejects(createFeishuTask({ ...create, description: description + 'x' }, opts), { code: 'invalid' });
+  await assert.rejects(updateFeishuTask({ ...ref, description: description + 'x' }, opts), { code: 'invalid' });
+  assert.equal(called, 2);
 });
