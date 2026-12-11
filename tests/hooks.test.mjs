@@ -87,7 +87,13 @@ function seedCache(dataDir, tasks) {
 
 test('SessionStart is cache-only, scoped to profile and project, and injects once', async t => {
   const dataDir = tmp(t);
-  assert.deepEqual((await runHook('SessionStart', base('empty'), dataDir)).output, {});
+  assert.deepEqual((await runHook('SessionStart', base('global-empty', { workspacePaths: [] }), dataDir)).output, {});
+  const newMatched = await runHook('SessionStart', base('new-ai-project', { workspacePaths: ['/Users/hanzebei/Documents/AI_Projects/TileTrace'] }), dataDir);
+  const newMatchedText = message(newMatched);
+  assert.match(newMatchedText, /TileTrace.*cli_aa8b0bc29a781cd4.*kanban Skill.*kanban_add.*无需确认/);
+  assert.ok(newMatchedText.length <= 600);
+  assert.equal(fs.existsSync(path.join(dataDir, 'bindings.json')), false);
+  assert.deepEqual((await runHook('SessionStart', base('new-ai-project', { workspacePaths: ['/Users/hanzebei/Documents/AI_Projects/TileTrace'] }), dataDir)).output, {});
   await saveWorkspaceBinding(WS, binding, { dataDir });
   await bindSession('one', binding, { dataDir });
   seedCache(dataDir, [
@@ -106,9 +112,17 @@ test('SessionStart is cache-only, scoped to profile and project, and injects onc
   assert.ok(text.length <= 600);
   assert.ok(hasInjectedSession('one', { dataDir }));
   assert.deepEqual((await runHook('SessionStart', base('one'), dataDir)).output, {});
+  const unboundInMapped = await runHook('SessionStart', base('unbound-with-tasks'), dataDir);
+  const unboundText = message(unboundInMapped);
+  assert.match(unboundText, /导出页面/);
+  assert.match(unboundText, /kanban_add.*kanban_start/);
+  assert.ok(unboundText.length <= 600);
   const concurrent = await Promise.all(Array.from({ length: 3 }, () => runHook('SessionStart', base('race'), dataDir)));
   assert.equal(concurrent.filter(message).length, 1, 'concurrent hooks must not both inject');
-  assert.deepEqual((await runHook('SessionStart', base('other', { workspacePaths: ['/unrelated'] }), dataDir)).output, {});
+  const otherResult = await runHook('SessionStart', base('other', { workspacePaths: ['/unrelated'] }), dataDir);
+  const otherText = message(otherResult);
+  assert.match(otherText, /unrelated.*未匹配默认飞书账号.*kanban Skill/);
+  assert.doesNotMatch(otherText, /登录验收|导出页面|其他账号|其他项目|历史完成/);
   assert.equal(fs.existsSync(path.join(dataDir, 'store.json')), false);
 });
 
@@ -129,6 +143,38 @@ test('PreInvocation deduplicates visibility but surfaces acceptance without chan
   seedCache(dataDir, [{ guid: 'task-1', title: '验收登录', completed: true }]);
   assert.deepEqual((await turn('验收通过')).output, {});
   assert.equal(readBindings({ dataDir }).sessions.session.lastNotifiedKey, '');
+});
+
+test('PreInvocation nudges unbound multi-turn project sessions once on turn 3 without touching bindings', async t => {
+  const dataDir = tmp(t);
+  const legacy = path.join(dataDir, 'store.json');
+  fs.writeFileSync(legacy, 'legacy-sentinel');
+  const aiWs = ['/Users/hanzebei/Documents/AI_Projects/超级勇者村'];
+  const turn = (id, invocationNum = 0, workspacePaths = aiWs) => runHook('PreInvocation', base(id, { invocationNum, workspacePaths, lastUserInput: '讨论一下地图系统' }), dataDir);
+  assert.deepEqual((await turn('multi', 0)).output, {});
+  assert.deepEqual((await turn('multi', 1)).output, {}); // tool sub-invocation does not count as a user turn
+  assert.deepEqual((await turn('multi', 0)).output, {});
+  const third = await turn('multi', 0);
+  assert.match(message(third), /多轮对话.*超级勇者村.*cli_aa8b0bc29a781cd4.*kanban Skill.*kanban_add.*无需确认/);
+  assert.deepEqual((await turn('multi', 0)).output, {}); // deduped after single nudge
+  for (let i = 0; i < 4; i += 1) {
+    assert.deepEqual((await turn('global-chat', 0, [])).output, {});
+  }
+  assert.equal(fs.existsSync(path.join(dataDir, 'bindings.json')), false);
+  assert.equal(fs.existsSync(path.join(dataDir, 'activity.jsonl')), false);
+  assert.equal(fs.readFileSync(legacy, 'utf8'), 'legacy-sentinel');
+  // Corrupt hook-state.json fails open and recovers cleanly.
+  fs.writeFileSync(path.join(dataDir, 'hook-state.json'), '{broken');
+  assert.deepEqual((await turn('recover', 0)).output, {});
+  assert.deepEqual((await turn('recover', 0)).output, {});
+  assert.match(message(await turn('recover', 0)), /多轮对话.*超级勇者村/);
+  // Binding a session before turn 3 switches cleanly to bound visibility and suppresses the unbound nudge.
+  assert.deepEqual((await turn('bound-early', 0)).output, {});
+  assert.deepEqual((await turn('bound-early', 0)).output, {});
+  await bindSession('bound-early', binding, { dataDir });
+  const boundTurn = await turn('bound-early', 0);
+  assert.match(message(boundTurn), /本会话绑定的飞书任务.*task-1/);
+  assert.doesNotMatch(message(boundTurn), /尚未绑定/);
 });
 
 test('ordinary prompts and child conversations never modify either card or binding files', async t => {

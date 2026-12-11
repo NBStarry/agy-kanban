@@ -38,14 +38,14 @@ const fields = { title: S('任务标题'), description: S('任务描述（允许
 const note = { note: S('进展、交付证据或总结，作为飞书任务评论'), nextStep: S('下一步，写入评论') };
 const binding = B('是否绑定当前会话；MCP 默认绑定（有 conversationId 时）。');
 const tools = [
-  ['brief', '查看当前项目状态概览、当前会话绑定和侧栏链接；未配置时列出账号并请求确认。', { ...project, refresh: B('强制刷新'), includeDoneRecent: { type: 'integer', minimum: 0, maximum: 10 } }],
+  ['brief', '查看当前项目状态概览、当前会话绑定和侧栏链接；仅工作区未匹配飞书账号时才列出账号请求确认。', { ...project, refresh: B('强制刷新'), includeDoneRecent: { type: 'integer', minimum: 0, maximum: 10 } }],
   ['list', '列出飞书任务，默认当前项目，可切换全部或指定账号；支持清单、状态与关键词筛选。', {
     ...project, ...tasklist, profile, scope: { type: 'string', enum: ['workspace', 'all', 'account'] },
     allWorkspaces: B('跨所有项目'), status: { type: 'string', enum: [...KANBAN_STATUSES, 'all'] },
     statuses: { type: 'array', items: status }, query: S('关键词'), refresh: B('强制刷新'), limit: { type: 'integer', minimum: 1, maximum: 5000 },
   }],
   ['get', '查看飞书任务详情和关联会话。', ref],
-  ['add', '登记已明确的需求到当前项目飞书清单；缺省负责人为当前账号本人，start=true 直接进入进行中。', {
+  ['add', '登记已明确的需求到当前项目飞书清单（清单缺失时按项目名自动创建并初始化分组，无需用户确认）；缺省负责人为当前账号本人，start=true 直接进入进行中。', {
     ...project, ...tasklist, profile, ...fields, assigneeOpenId: S('负责人 open_id；默认自己'),
     dueTimestamp: { type: 'integer', minimum: 0, description: '有明确时区的截止时间，转为 Unix 毫秒时间戳' },
     idempotencyKey: S('同一次新建重试时重用的幂等键'), start: B('立即开工'),
@@ -59,7 +59,7 @@ const tools = [
   ['reopen', '重开已完成的飞书任务，默认保留原分组；可指定目标分组。', { ...ref, ...fields, ...note, status: { type: 'string', enum: KANBAN_STATUSES.filter(s => s !== 'done') } }],
   ['update', '修改飞书任务标题、描述或状态，可附评论，不改变会话绑定。', { ...ref, ...fields, ...note, status }],
   ['bind_session', '显式绑定或解绑指定会话；unlink=true 时不修改飞书任务。', { ...ref, unlink: B('解除绑定') }, ['conversationId']],
-  ['workspace_config', '只查看工作区映射可省略 profile、清单与 initialize。用户确认后配置 profile 和清单 GUID/名称，initialize=true 时创建缺失清单或分组。', {
+  ['workspace_config', '只查看工作区映射可省略 profile、清单与 initialize。账号已确定时可直接按项目名 initialize=true 自动创建缺失清单与分组，无需用户确认；仅工作区未命中默认账号规则时才需先向用户确认飞书 profile。', {
     ...project, ...tasklist, profile, tasklistName: S('项目清单名称（不区分大小写）'),
     initialize: B('初始化清单与分组'), refresh: B('重新发现账号'),
   }],
@@ -99,7 +99,7 @@ async function handle(message) {
         protocolVersion: typeof params.protocolVersion === 'string' && params.protocolVersion ? params.protocolVersion : DEFAULT_PROTOCOL,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'agy-kanban', title: '需求看板', version: VERSION },
-        instructions: '飞书任务是唯一真源。会话开始用 kanban_brief；未配置时先向用户确认账号和项目清单。获得用户的任务变更意图后，主动调用相应工具登记、开工、记录进展或完成。',
+        instructions: '飞书任务是唯一真源。对话确立明确的开发/工程需求时，查重后主动调用 kanban_add（start=true）自动建/复用本项目飞书清单并绑定会话，无需询问确认；仅当工作区未匹配任何默认飞书账号时先向用户确认账号。',
       });
     case 'ping': return reply({});
     case 'tools/list': return reply({ tools: TOOLS });

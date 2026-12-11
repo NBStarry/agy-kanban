@@ -185,6 +185,8 @@ test('workspace discovery requires no task writes and never guesses an unmatched
 
 test('workspace_config, all MCP write intents, task links, account and compatibility reads', async t => {
   const { opts, calls, call, comments } = fixture(t, { existing: false });
+  const missingListBrief = await call('brief', { workspace: ROUTED });
+  assert.match(missingListBrief, /直接调用 kanban_add.*无需确认/);
   const init = await call('workspace_config', { workspace: WS, profile: PREFIX_PROFILE, tasklistName: 'Project', initialize: true });
   assert.equal(init.mapping.tasklistGuid, LIST);
   assert.deepEqual(Object.keys(init.mapping.sections).sort(), ['blocked', 'doing', 'review', 'todo']);
