@@ -30,25 +30,27 @@ function autoExtractGuidance(profile, { hasTasks = false } = {}) {
 function unboundMultiTurnNudge(workspaceName, profile) {
   const ws = clip(workspaceName, 40);
   const account = profile ? '默认账号 ' + clip(profile, 64) : '未匹配默认账号';
-  const prompt = '[需求看板提醒] 本会话已进行多轮对话且尚未绑定飞书任务（项目 ' + ws + '，' + account
-    + '）；若此前或当前已开展/收敛出明确的开发、配置、脚本或文档改造需求（非纯问答），请读 kanban Skill，';
+  const prompt = '[需求看板必办] 本会话已进行多轮对话且尚未绑定飞书任务（项目 ' + ws + '，' + account
+    + '）；请在本轮回复前立即核对：只要本会话此前或当前已开展实质开发、PR、配置、脚本或文档改造（非纯问答），务必立即补绑看板';
   return prompt + (profile
-    ? '查重后直接调用 kanban_add（start: true，附 decided/why/nextAction）按项目名自动建/复用飞书清单并附链接，无需确认；续做已有任务用 kanban_start。'
-    : '先确认一次飞书账号，再调用 kanban_add（start: true，附 decided/why/nextAction）自动建清单并附链接。');
+    ? '（用户已全局授权自动建卡绑定，无需询问，不要因本轮只是同步进度或收口而跳过）：先 kanban_list 查重，已有对应任务直接 kanban_start，'
+      + '否则直接调用 kanban_add（start: true，用纯文本填 decided/why/nextAction）按项目名自动建/复用飞书清单并附链接（规范见 kanban Skill）。'
+    : '（不要因本轮只是同步进度或收口而跳过）：先确认一次飞书账号，再调用 kanban_add（start: true，用纯文本填 decided/why/nextAction）自动建清单并附链接（规范见 kanban Skill）。');
 }
 
 function driftNudge(current) {
   const title = '「' + clip(current.title || current.taskGuid, 75) + '」';
-  const add = '先读 kanban Skill 查重后直接用 kanban_add（start: true，附 decided/why/nextAction）新建飞书任务并置顶';
+  const action = '务必保留老任务不动，先 kanban_list 查重，已有对应任务直接 kanban_start 绑定，否则直接调用 kanban_add（start: true，用纯文本填 decided/why/nextAction）'
+    + '新建飞书任务并置顶显示（用户已全局授权自动建卡绑定，无需询问，不要因本轮只是同步进度或收口而跳过；规范见 kanban Skill）';
   if (current.kanbanStatus === 'done') {
-    return '[需求看板漂移核对] 本会话原任务' + title + '已完成；若已切入新工程需求，请' + add + '绑定。';
+    return '[需求看板必办 · 漂移核对] 本会话原任务' + title + '已完成；请在本轮回复前核对：若已切入新工程/PR/配置/文档需求，请' + action + '并附链接。';
   }
   if (current.kanbanStatus === 'review') {
-    return '[需求看板漂移核对] 本会话当前主绑定仍停在「待验收」任务' + title
-      + '；若当前推进的是新需求（非该任务的验收收尾），请保留老任务在待验收不动，' + add + '显示（或用 kanban_start 关联已有任务）。';
+    return '[需求看板必办 · 漂移核对] 本会话当前主绑定仍停在「待验收」任务' + title
+      + '；请在本轮回复前立即核对：若当前推进的是新需求或新 PR（非该老任务的验收收尾），请' + action + '并附链接。';
   }
-  return '[需求看板锚定] 本会话当前主任务：' + title + '（' + STATUS_LABELS[current.kanbanStatus] + '）；'
-    + '若当前开发已切到独立新需求，请保留老任务不动，' + add + '；若仍在推进本任务且刚定案，请用 kanban_decision 更新 3 行结论。';
+  return '[需求看板必办 · 任务锚定] 本会话当前主任务：' + title + '（' + STATUS_LABELS[current.kanbanStatus] + '）；'
+    + '请在本轮回复前核对：若当前工作已切到独立新需求或新 PR，请' + action + '；若仍在推进本任务且刚定案，请用 kanban_decision 更新 3 行结论。';
 }
 
 function taskStatus(task, tasklistGuid, cache, fallback = 'todo') {

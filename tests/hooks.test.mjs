@@ -191,9 +191,10 @@ test('PreInvocation counts only quiet user turns and nudges review/done on 3 and
         assert.doesNotMatch(acceptance, /漂移核对|锚定/);
       }
       const text = await turn();
-      if (status === 'doing' && i === 12) assert.match(text, /需求看板锚定.*kanban_add.*kanban_decision/);
+      if (status === 'doing' && i === 12) assert.match(text, /需求看板必办 · 任务锚定.*本轮回复前.*新 PR.*kanban_list.*kanban_start.*kanban_add.*kanban_decision/);
       else if (status !== 'doing' && (i === 3 || i === 11)) {
-        assert.match(text, status === 'done' ? /漂移核对.*已完成.*kanban_add/ : /漂移核对.*待验收.*kanban_add.*kanban_start/);
+        assert.match(text, status === 'done' ? /漂移核对.*已完成.*新工程/ : /漂移核对.*待验收.*新 PR.*非该老任务的验收收尾/);
+        assert.match(text, /需求看板必办.*本轮回复前.*保留老任务不动.*kanban_list.*kanban_start.*kanban_add.*置顶显示.*同步进度或收口.*并附链接/);
       } else assert.equal(text, '');
     }
     assert.deepEqual(readBindings(opts).sessions[status], snapshot);
@@ -230,14 +231,14 @@ test('PreInvocation nudges unbound multi-turn project sessions on turns 3 and 8 
   assert.deepEqual((await turn('multi', 1)).output, {}); // tool sub-invocation does not count as a user turn
   assert.deepEqual((await turn('multi', 0)).output, {});
   const third = await turn('multi', 0);
-  assert.match(message(third), /多轮对话.*超级勇者村.*cli_aa8b0bc29a781cd4.*kanban Skill.*kanban_add.*无需确认/);
+  assert.match(message(third), /需求看板必办.*多轮对话.*超级勇者村.*cli_aa8b0bc29a781cd4.*本轮回复前立即核对.*无需询问.*同步进度或收口.*kanban_list.*kanban_start.*kanban_add.*kanban Skill/);
   for (let i = 4; i <= 7; i++) assert.deepEqual((await turn('multi')).output, {});
-  assert.match(message(await turn('multi')), /此前或当前.*开发、配置、脚本或文档改造.*查重.*decided\/why\/nextAction.*kanban_start/);
+  assert.match(message(await turn('multi')), /此前或当前.*开发、PR、配置、脚本或文档改造.*查重.*kanban_start.*用纯文本填 decided\/why\/nextAction/);
   assert.deepEqual((await turn('multi')).output, {});
   const unmapped = () => turn('unmapped', 0, ['/mock/unmapped']);
   await unmapped();
   await unmapped();
-  assert.match(message(await unmapped()), /未匹配默认账号.*非纯问答.*先确认一次飞书账号.*kanban_add.*nextAction/);
+  assert.match(message(await unmapped()), /需求看板必办.*未匹配默认账号.*非纯问答.*先确认一次飞书账号.*kanban_add.*用纯文本填.*nextAction.*附链接/);
   for (let i = 0; i < 4; i += 1) {
     assert.deepEqual((await turn('global-chat', 0, [])).output, {});
   }
