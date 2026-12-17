@@ -29,12 +29,12 @@ function autoExtractGuidance(profile, { hasTasks = false } = {}) {
 
 function unboundMultiTurnNudge(workspaceName, profile) {
   const ws = clip(workspaceName, 40);
-  if (profile) {
-    return '[需求看板提醒] 本会话已进行多轮对话且尚未绑定飞书任务（项目 ' + ws + '，默认账号 ' + clip(profile, 64)
-      + '）；若已收敛出明确的开发/工程需求，请读 kanban Skill，查重后直接调用 kanban_add（start: true）按项目名自动建/复用飞书清单并附链接，无需确认（纯问答/讨论无需建任务）。';
-  }
-  return '[需求看板提醒] 本会话已进行多轮对话且尚未绑定飞书任务（项目 ' + ws
-    + '，未匹配默认账号）；若已收敛出明确的开发/工程需求，请读 kanban Skill，先确认一次飞书账号，再调用 kanban_add（start: true）自动建清单并附链接（纯问答/讨论无需建任务）。';
+  const account = profile ? '默认账号 ' + clip(profile, 64) : '未匹配默认账号';
+  const prompt = '[需求看板提醒] 本会话已进行多轮对话且尚未绑定飞书任务（项目 ' + ws + '，' + account
+    + '）；若此前或当前已开展/收敛出明确的开发、配置、脚本或文档改造需求（非纯问答），请读 kanban Skill，';
+  return prompt + (profile
+    ? '查重后直接调用 kanban_add（start: true，附 decided/why/nextAction）按项目名自动建/复用飞书清单并附链接，无需确认；续做已有任务用 kanban_start。'
+    : '先确认一次飞书账号，再调用 kanban_add（start: true，附 decided/why/nextAction）自动建清单并附链接。');
 }
 
 function driftNudge(current) {

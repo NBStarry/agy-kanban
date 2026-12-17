@@ -220,7 +220,7 @@ test('old notified review and doing bindings nudge immediately and SessionStart 
   }
 });
 
-test('PreInvocation nudges unbound multi-turn project sessions once on turn 3 without touching bindings', async t => {
+test('PreInvocation nudges unbound multi-turn project sessions on turns 3 and 8 without touching bindings', async t => {
   const dataDir = tmp(t);
   const legacy = path.join(dataDir, 'store.json');
   fs.writeFileSync(legacy, 'legacy-sentinel');
@@ -231,7 +231,13 @@ test('PreInvocation nudges unbound multi-turn project sessions once on turn 3 wi
   assert.deepEqual((await turn('multi', 0)).output, {});
   const third = await turn('multi', 0);
   assert.match(message(third), /多轮对话.*超级勇者村.*cli_aa8b0bc29a781cd4.*kanban Skill.*kanban_add.*无需确认/);
-  assert.deepEqual((await turn('multi', 0)).output, {}); // deduped after single nudge
+  for (let i = 4; i <= 7; i++) assert.deepEqual((await turn('multi')).output, {});
+  assert.match(message(await turn('multi')), /此前或当前.*开发、配置、脚本或文档改造.*查重.*decided\/why\/nextAction.*kanban_start/);
+  assert.deepEqual((await turn('multi')).output, {});
+  const unmapped = () => turn('unmapped', 0, ['/mock/unmapped']);
+  await unmapped();
+  await unmapped();
+  assert.match(message(await unmapped()), /未匹配默认账号.*非纯问答.*先确认一次飞书账号.*kanban_add.*nextAction/);
   for (let i = 0; i < 4; i += 1) {
     assert.deepEqual((await turn('global-chat', 0, [])).output, {});
   }
@@ -250,6 +256,32 @@ test('PreInvocation nudges unbound multi-turn project sessions once on turn 3 wi
   const boundTurn = await turn('bound-early', 0);
   assert.match(message(boundTurn), /本会话绑定的飞书任务.*task-1/);
   assert.doesNotMatch(message(boundTurn), /尚未绑定/);
+});
+
+test('unbound cooldown starts only after the first nudge and resets the five-turn interval', t => {
+  const opts = { dataDir: tmp(t) };
+  const start = Date.now();
+  const hour = 3600_000;
+  const turn = offset => recordUnboundTurn('new', { nowMs: start + offset }, opts).shouldNudge;
+  assert.equal(turn(0), false);
+  assert.equal(turn(2 * hour), false);
+  assert.equal(turn(2 * hour), true);
+  assert.equal(turn(3 * hour - 1), false);
+  assert.equal(turn(3 * hour), true);
+  for (let i = 1; i <= 4; i++) assert.equal(turn(3 * hour + i), false);
+  assert.equal(turn(3 * hour + 5), true);
+});
+
+test('legacy nudged sessions resume from their last timestamp and count without migration', t => {
+  const opts = { dataDir: tmp(t) };
+  const nowMs = Date.now();
+  const legacy = { count: 3, nudged: true, updatedAt: new Date(nowMs - 2 * 3600_000).toISOString() };
+  const turns = { old: legacy, recent: { ...legacy, updatedAt: new Date(nowMs).toISOString() } };
+  fs.writeFileSync(path.join(opts.dataDir, 'hook-state.json'), JSON.stringify({ turns }));
+  const turn = id => recordUnboundTurn(id, { nowMs }, opts);
+  assert.deepEqual(turn('old'), { count: 4, shouldNudge: true });
+  assert.deepEqual(turn('old'), { count: 5, shouldNudge: false });
+  for (let count = 4; count <= 8; count++) assert.deepEqual(turn('recent'), { count, shouldNudge: count === 8 });
 });
 
 test('ordinary prompts and child conversations never modify either card or binding files', async t => {
