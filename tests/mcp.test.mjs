@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { appendActivity } from '../lib/activity.mjs';
 import { readBindings } from '../lib/bindings.mjs';
+import { readFeishuCache } from '../lib/feishu.mjs';
 import { runKanban } from '../lib/kanban.mjs';
 import { callTool } from '../scripts/kanban-mcp.mjs';
 
@@ -59,7 +60,7 @@ const LINK = 'https://applink.feishu.cn/client/todo/task?guid=' + GUID;
 const LIST = 'list-one';
 const ROLE_NAMES = { todo: '待办', doing: '进行中', blocked: '阻塞', review: '待验收' };
 
-function fixture(t, { existing = true, deny = null, defaultSectionName = ROLE_NAMES.todo } = {}) {
+function fixture(t, { existing = true, deny = null, failReminder = false, defaultSectionName = ROLE_NAMES.todo } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-kanban-mcp-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const calls = [];
@@ -107,6 +108,13 @@ function fixture(t, { existing = true, deny = null, defaultSectionName = ROLE_NA
         return ok({ section });
       }
       case 'task tasks get': assert.ok(row); return ok({ task: row });
+      case 'task tasks create':
+        own = { ...data, guid: GUID, completed_at: '0', tasklists: [{ ...data.tasklists[0], section_guid: 'sec-todo' }] };
+        return ok({ task: own });
+      case 'task +reminder':
+        if (failReminder) return reply({ ok: false, error: { type: 'authorization', message: 'private-cli-detail' } });
+        row.reminders = argv.includes('--remove') ? [] : [{ relative_fire_minute: parseInt(flag(argv, '--set'), 10) }];
+        return ok({});
       case 'task +create':
         assert.equal(flag(argv, '--assignee'), 'ou_fixture');
         assert.ok(flag(argv, '--idempotency-key'));
@@ -151,8 +159,8 @@ test('stdio MCP handshake, listed tools, notifications and Content-Length framin
     server.notify('notifications/initialized', {});
     assert.deepEqual((await server.request('ping')).result, {});
     assert.deepEqual((await server.request('tools/list')).result.tools.map(t => t.name).sort(), [
-      'kanban_add', 'kanban_bind_session', 'kanban_block', 'kanban_brief', 'kanban_complete', 'kanban_feishu_tasks', 'kanban_get',
-      'kanban_list', 'kanban_note', 'kanban_reopen', 'kanban_review', 'kanban_start', 'kanban_update', 'kanban_workspace_config',
+      'kanban_add', 'kanban_bind_session', 'kanban_block', 'kanban_brief', 'kanban_complete', 'kanban_decision', 'kanban_feishu_tasks', 'kanban_get',
+      'kanban_list', 'kanban_note', 'kanban_remind', 'kanban_reopen', 'kanban_review', 'kanban_start', 'kanban_update', 'kanban_workspace_config',
     ]);
     assert.equal((await server.request('nope/method')).error.code, -32601);
     assert.equal((await server.call('kanban_archive')).isError, true);
@@ -161,6 +169,105 @@ test('stdio MCP handshake, listed tools, notifications and Content-Length framin
     server.child.stdin.write('Content-Length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body);
     assert.match(await framed, /^Content-Length: \d+\r\n\r\n.*"id":77/);
   } finally { await server.close(); }
+});
+
+const due = '2026-12-18T15:00:00.123+08:00';
+test('remind creates a personal timed task without binding global workspace or replacing the main task', async t => {
+  const { call, calls, opts } = fixture(t, { existing: false });
+  const conversationId = 'quick';
+  await call('bind_session', { conversationId, profile: PREFIX_PROFILE, guid: OTHER });
+  const before = readBindings(opts);
+  calls.length = 0;
+  const result = await call('remind', { conversationId, summary: '回电', due, idempotencyKey: 'once' });
+  assert.equal(result.action, 'remind');
+  assert.equal(result.task.profile, PREFIX_PROFILE);
+  assert.equal(result.task.due, 1797577200123);
+  assert.equal(result.task.reminderMinutes, 0);
+  assert.equal(result.task.hasReminder, true);
+  assert.deepEqual(readBindings(opts), before);
+  assert.ok(calls.some(a => a[1] === '+tasklist-create' && a.includes('随手提醒')));
+  assert.ok(!calls.some(a => a[1] === 'sections' && a[2] === 'create'));
+  const created = JSON.parse(calls.find(a => a[1] === 'tasks' && a[2] === 'create').at(-1));
+  assert.deepEqual(created.reminders, [{ relative_fire_minute: 0 }]);
+  assert.equal(created.client_token, 'once');
+  calls.length = 0;
+  const muted = await call('remind', { workspace: WS, conversationId, title: '待办', dueTimestamp: 1797577200123, reminderMinutes: false, bindSession: true });
+  assert.equal(muted.task.hasReminder, false);
+  assert.equal(readBindings(opts).sessions[conversationId].taskGuid, GUID);
+  assert.equal(readBindings(opts).workspaces[WS], undefined);
+  assert.ok(!calls.some(a => a[1] === '+tasklist-create'));
+});
+
+test('remind follows a project or explicit account without remapping it or falling back', async t => {
+  const { call, calls, opts } = fixture(t);
+  const args = { title: '提醒', workspace: ROUTED, due };
+  const project = await call('remind', { ...args, reminderMinutes: 43200 });
+  assert.equal(project.task.reminderMinutes, 43200);
+  assert.equal(project.task.tasklistName, 'pRoJeCt');
+  const mapping = readBindings(opts).workspaces[ROUTED];
+  assert.equal(mapping.tasklistGuid, LIST);
+  calls.length = 0;
+  const other = await call('remind', { ...args, profile: 'other-tenant', tasklistName: '会议跟进' });
+  assert.equal(other.task.profile, 'other-tenant');
+  assert.ok(calls.every(a => a.includes('other-tenant')));
+  assert.ok(calls.some(a => a.includes('会议跟进')));
+  assert.deepEqual(readBindings(opts).workspaces[ROUTED], mapping);
+  const denied = fixture(t, { deny: 'other-tenant' });
+  await denied.call('remind', { ...args, profile: 'other-tenant' }, /未授权/);
+  assert.ok(denied.calls.every(a => a.includes('other-tenant')));
+});
+
+test('invalid schedules fail before any CLI dispatch', async t => {
+  const { call, calls } = fixture(t);
+  for (const value of [null, undefined, '2026-02-29T11:30:00Z', '2026-12-18T15:00', '2026-12-18', -1, 'bad']) {
+    await call('remind', { title: '测试', due: value }, /due|截止/);
+  }
+  for (const reminderMinutes of [-1, 43201, 0.5, '5', true]) {
+    await call('add', { workspace: ROUTED, title: '测试', due, reminderMinutes }, /reminderMinutes/);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('failed reminder after PATCH reports partial success and caches only the confirmed change', async t => {
+  const { call, opts } = fixture(t, { failReminder: true });
+  const conversationId = 'partial';
+  await call('add', { workspace: ROUTED, conversationId, title: '定时' });
+  const message = await call('update', { conversationId, due }, /已更新，但提醒未确认/);
+  assert.doesNotMatch(message, /private-cli-detail/);
+  const cached = readFeishuCache(opts).tasks.find(task => task.guid === GUID);
+  assert.equal(cached.due, Date.parse(due));
+  assert.equal(cached.hasReminder, false);
+});
+
+test('decision writes bound description then comment; reminders update independently and clear', async t => {
+  const { call, calls, comments, opts } = fixture(t);
+  const conversationId = 'bound';
+  await call('add', { workspace: ROUTED, conversationId, title: '实现', description: '## 证据\n内容' });
+  await call('update', { conversationId, title: '新标题' });
+  assert.ok(!calls.some(a => a[1] === '+reminder'));
+  const decision = { decided: '用缓存', why: '离线', nextAction: '复测' };
+  const result = await call('decision', { conversationId, ...decision, status: 'doing', due, reminderMinutes: 15 });
+  assert.deepEqual(result.decision, decision);
+  assert.equal(result.task.kanbanStatus, 'doing');
+  assert.equal(result.task.reminderMinutes, 15);
+  const cached = readFeishuCache(opts).tasks.find(task => task.guid === GUID);
+  assert.deepEqual(cached.latestDecision, decision);
+  assert.equal(cached.reminderMinutes, 15);
+  assert.equal(result.task.description, comments[0] + '\n\n## 证据\n内容');
+  assert.equal(result.comment.commentId, '1');
+  assert.equal(calls.at(-1)[1], '+comment');
+  assert.deepEqual(calls.find(a => a[1] === '+reminder').slice(-4), ['--task-id', GUID, '--set', '15m']);
+  assert.equal((await call('get', { conversationId })).task.reminderMinutes, 15);
+  const off = await call('update', { conversationId, reminderMinutes: null });
+  assert.equal(off.task.hasReminder, false);
+  assert.equal(off.task.due, Date.parse(due));
+  assert.deepEqual(calls.at(-1).slice(-3), ['--task-id', GUID, '--remove']);
+  const cleared = await call('update', { conversationId, due: null });
+  assert.equal(cleared.task.due, null);
+  assert.equal(cleared.task.reminderMinutes, null);
+  assert.equal(calls.at(-1).at(-1), '--remove');
+  await call('decision', { ...decision, conversationId, status: 'done' }, /状态/);
+  assert.equal(comments.length, 1);
 });
 
 test('workspace discovery requires no task writes and never guesses an unmatched tenant', async t => {

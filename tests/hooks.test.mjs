@@ -97,7 +97,7 @@ test('SessionStart is cache-only, scoped to profile and project, and injects onc
   await saveWorkspaceBinding(WS, binding, { dataDir });
   await bindSession('one', binding, { dataDir });
   seedCache(dataDir, [
-    { guid: 'task-1', title: '登录验收' }, { guid: 'task-2', title: '导出页面' },
+    { guid: 'task-1', title: '登录验收', description: '## 最新结论（3 行）\n定了什么: 用缓存\n为什么: 离线\n下一步唯一动作: 复测' }, { guid: 'task-2', title: '导出页面' },
     { guid: 'task-3', title: '其他账号', profile: 'other' },
     { guid: 'task-4', title: '其他项目', tasklistGuids: ['list-other'] },
     { guid: 'task-5', title: '历史完成', completed: true },
@@ -107,6 +107,7 @@ test('SessionStart is cache-only, scoped to profile and project, and injects onc
   assert.equal(result.code, 0);
   assert.deepEqual(Object.keys(result.output.injectSteps[0].systemMessage), ['systemMessage']);
   assert.match(text, /本会话绑定.*登录验收.*task-1/);
+  assert.match(text, /task-1\]\n结论：用缓存｜下一步：复测/);
   assert.match(text, /待办.*导出页面/);
   assert.doesNotMatch(text, /其他账号|其他项目|历史完成/);
   assert.ok(text.length <= 600);
@@ -219,6 +220,10 @@ test('fail-open: invalid stdin, unknown event, corrupt bindings and bad data dir
 
 test('brief remains bounded even with very long task titles', () => {
   const long = 'x'.repeat(10_000);
+  const doing = { title: '任务', guid: 't1', kanbanStatus: 'doing', latestDecision: { nextAction: long } };
+  const brief = formatResumeBrief({ tasks: [doing, doing] }, 900);
+  assert.equal(brief.match(/｜下一步：/g)?.length, 1);
+  assert.ok(brief.length <= 600);
   const text = formatResumeBrief({ workspaceName: long, session: { ...binding, title: long }, tasks: Array.from({ length: 20 }, () => ({ guid: long, title: long, kanbanStatus: 'doing' })) });
   assert.ok(text.length <= 600);
   assert.match(text, /task-1/);

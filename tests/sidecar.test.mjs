@@ -65,6 +65,12 @@ function runFile(_binary, args, options, callback) {
       } else data = { task };
       break;
     case 'tasks patch': Object.assign(task, JSON.parse(flag('--data')).task); data = { task }; break;
+    case 'tasks create': {
+      const body = JSON.parse(flag('--data'));
+      const added = { ...card('mock-timed', body.summary, '', 0), due: body.due, reminders: body.reminders };
+      tasks.set(added.guid, added); data = { task: added }; break;
+    }
+    case '+reminder': task.reminders = flag('--set') ? [{ relative_fire_minute: parseInt(flag('--set'), 10) }] : []; data = {}; break;
     case '+create': {
       assert.equal(flag('--assignee'), 'ou_mock');
       assert.ok(flag('--idempotency-key'));
@@ -76,7 +82,7 @@ function runFile(_binary, args, options, callback) {
     case '+tasklist-task-add': task.tasklists[0].section_guid = flag('--section-guid'); data = { failed_count: 0 }; break;
     case '+complete': task.completed_at = '1672531200000'; data = { status: 'done' }; break;
     case '+reopen': task.completed_at = '0'; data = { status: 'todo' }; break;
-    case '+comment': assert.equal(flag('--content'), 'mock note'); data = { comment_id: 'mock-comment' }; break;
+    case '+comment': assert.match(flag('--content'), /^(mock note$|## 最新结论)/); data = { comment_id: 'mock-comment' }; break;
     default: throw new Error('Unhandled mock CLI: ' + command);
   }
   return result({ ok: true, identity: 'user', data });
@@ -174,6 +180,27 @@ test('create, update, comment, move, complete and reopen do not use the focused 
   assert.equal(readBindings(opts).sessions[CONV_A].taskGuid, 'mock-backlog');
   assert.equal(tasks.get('mock-backlog').completed_at, '0');
   assert.equal(existsSync(join(opts.dataDir, 'store.json')), false);
+});
+
+test('sidecar forwards deadlines and requires an explicit confirmed decision target', async () => {
+  const due = '2026-12-18T15:00:00+08:00';
+  const created = await mutate('/api/feishu/create', { ...target, title: '定时', due, reminderMinutes: 12 });
+  assert.equal(created.task.reminderMinutes, 12);
+  const ref = { ...target, guid: created.task.guid };
+  const edit = await mutate('/api/feishu/update', { ...ref, dueTimestamp: Date.parse(due) + 1 });
+  assert.equal(edit.task.reminderMinutes, 0);
+  assert.equal(edit.task.due, Date.parse(due) + 1);
+  const decision = { decided: '分批', why: '降低风险', nextAction: '验证首批' };
+  const route = '/api/feishu/decision';
+  for (const bad of [{ confirm: false }, { guid: '' }, { profile: '' }]) {
+    assert.equal((await req(route, { ...ref, ...decision, confirm: true, ...bad })).status, 400);
+  }
+  const result = await mutate(route, { ...ref, ...decision, due: null });
+  assert.deepEqual(result.task.latestDecision, decision);
+  assert.equal(result.task.due, null);
+  await mutate('/api/feishu/send-to-session', { ...ref, conversationId: CONV_B });
+  assert.match(sends.at(-1).args[2], /定了什么：分批.*为什么：降低风险.*下一步唯一动作：验证首批/s);
+  await mutate('/api/feishu/unbind-session', { ...ref, conversationId: CONV_B });
 });
 
 test('explicit binding, send and unlink use the selected session; send failures report partial success', async () => {

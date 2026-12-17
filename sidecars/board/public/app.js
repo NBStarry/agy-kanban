@@ -240,12 +240,90 @@
       h('div', { class: 'stack' }, items.length ? items.map((item) => card(item, false)) : empty()));
   }
 
-  function cardExcerpt(description = '') {
-    return description.split(/\r?\n/)
+  const DECISION_SECTION_RE = /^## 最新结论（3 行）[ \t]*\r?$(?:[\s\S]*?)(?=^## |(?![\s\S]))/m;
+
+  function stripDecisionSection(description = '') {
+    return String(description || '').replace(DECISION_SECTION_RE, '').trim();
+  }
+
+  function cardExcerpt(description = '', hasDecision = false) {
+    const source = hasDecision ? stripDecisionSection(description) : description;
+    return source.split(/\r?\n/)
       .map((line) => line.trim())
       .filter((line) => line && !/^#{1,6}(\s|$)/.test(line))
       .map((line) => line.replace(/^(?:[-*+]\s+)?(?:\[[ xX]\]|[☐☑☒])\s*/, '').trim())
       .filter(Boolean).join(' ');
+  }
+
+  function reminderLabel(task) {
+    if (!task?.hasReminder) return '';
+    const m = task.reminderMinutes;
+    if (m === 0) return '到点准时响';
+    if (Number.isInteger(m) && m > 0) {
+      if (m % 1440 === 0) return '提前 ' + (m / 1440) + ' 天响';
+      if (m % 60 === 0) return '提前 ' + (m / 60) + ' 小时响';
+      return '提前 ' + m + ' 分钟响';
+    }
+    return '已设飞书提醒';
+  }
+
+  function toLocalInputValue(ms) {
+    const raw = Number(ms);
+    if (!Number.isFinite(raw) || raw <= 0) return '';
+    const dt = new Date(raw);
+    return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}T${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+  }
+
+  function localInputToIso(value) {
+    const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2}))?$/.exec(String(value || '').trim());
+    if (!m) return '';
+    const dt = new Date(`${m[1]}:${m[2] || '00'}`);
+    if (!Number.isFinite(dt.getTime())) return '';
+    const offsetMin = -dt.getTimezoneOffset();
+    const sign = offsetMin >= 0 ? '+' : '-';
+    const abs = Math.abs(offsetMin);
+    return `${m[1]}:${m[2] || '00'}${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
+  }
+
+  function scheduleControls(task = null) {
+    const initialDue = task && !task.allDay && task.due ? toLocalInputValue(task.due) : '';
+    const initialRem = !initialDue ? '0' : (!task?.hasReminder ? 'none' : String(Number.isInteger(task.reminderMinutes) ? task.reminderMinutes : 0));
+    const presets = [['0', '到点准时响（默认）'], ['15', '提前 15 分钟响'], ['30', '提前 30 分钟响'], ['60', '提前 1 小时响'], ['none', '不提醒']];
+    if (initialRem !== 'none' && !presets.some(([val]) => val === initialRem)) {
+      presets.splice(1, 0, [initialRem, '提前 ' + initialRem + ' 分钟响']);
+    }
+    const dueId = 'kb-due-' + Math.random().toString(36).slice(2, 8);
+    const dueInput = h('input', { id: dueId, type: 'datetime-local', name: 'dueLocal', value: initialDue });
+    const remSelect = select(presets.map(([val, label]) => option(val, label)), initialRem, { name: 'reminderMinutes' });
+    const syncDisabled = () => {
+      remSelect.disabled = !dueInput.value;
+    };
+    dueInput.addEventListener('input', syncDisabled);
+    dueInput.addEventListener('change', syncDisabled);
+    syncDisabled();
+    const clearBtn = button('清空时间', () => {
+      dueInput.value = '';
+      syncDisabled();
+    }, { class: 'text-button schedule-clear' });
+    const node = h('div', { class: 'schedule-grid' },
+      h('div', { class: 'field' }, h('div', { class: 'field-head' }, h('label', { for: dueId }, '截止时间（可选）'), clearBtn), dueInput),
+      field('飞书响铃提醒', remSelect),
+    );
+    const read = (isUpdate = false) => {
+      const nextDue = dueInput.value.trim();
+      const nextRem = remSelect.value;
+      if (!isUpdate) {
+        if (!nextDue) return {};
+        return { due: localInputToIso(nextDue), reminderMinutes: nextRem === 'none' ? null : Number(nextRem) };
+      }
+      if (!nextDue) return initialDue ? { due: null } : {};
+      if (nextDue === initialDue && nextRem === initialRem) return {};
+      const payload = {};
+      if (nextDue !== initialDue) payload.due = localInputToIso(nextDue);
+      payload.reminderMinutes = nextRem === 'none' ? null : Number(nextRem);
+      return payload;
+    };
+    return { node, read };
   }
 
   function formatDue(task, nowMs = Date.now()) {
@@ -297,10 +375,14 @@
   function dueChip(task, detailed = false) {
     const due = formatDue(task);
     if (!due) return false;
+    const isDone = statusOf(task) === 'done';
+    const ring = Boolean(task.hasReminder) && !isDone;
+    const ringNote = reminderLabel(task);
     const text = detailed
-      ? (due.tone === 'overdue' ? '已逾期 · ' + due.full : 'DDL · ' + due.full)
-      : due.label;
-    return h('span', { class: 'due-chip', 'data-due': due.tone, title: '截止时间：' + due.full }, text);
+      ? (ring ? '🔔 ' : '') + (due.tone === 'overdue' ? '已逾期 · ' + due.full : 'DDL · ' + due.full) + (ring && ringNote ? '（' + ringNote + '）' : '')
+      : (ring ? '🔔 ' : '') + due.label;
+    const title = '截止时间：' + due.full + (ringNote ? ' · ' + ringNote : '');
+    return h('span', { class: 'due-chip', 'data-due': due.tone, 'data-reminder': ring ? 'on' : 'off', title }, text);
   }
 
   async function toggleComplete(task, event) {
@@ -335,10 +417,14 @@
     const isDone = status === 'done';
     const key = task.profile + '|' + task.guid;
     const busy = toggling.has(key);
-    const excerpt = cardExcerpt(task.description);
+    const decision = task.latestDecision;
+    const excerpt = cardExcerpt(task.description, Boolean(decision));
     const actionLabel = busy ? (isDone ? '重开中…' : '完成中…') : (isDone ? '↺ 重开' : '✓ 完成');
     return h('article', { class: 'card', 'data-status': status },
       h('h3', {}, button(task.title || '未命名任务', (event) => openTask(task, event.currentTarget), { class: 'card-title', 'data-task-key': key })),
+      decision?.nextAction && h('p', { class: 'decision-next', title: '定了什么：' + decision.decided + '\n为什么：' + decision.why },
+        h('span', { class: 'decision-next-tag' }, '▶ 下一步'),
+        h('span', { class: 'decision-next-text' }, decision.nextAction)),
       excerpt && h('p', { class: 'excerpt' }, excerpt),
       h('div', { class: 'card-meta' }, [
         aux && h('span', { class: 'status-chip' }, LABELS[status]),
@@ -487,18 +573,21 @@
     const bindCheck = conversationId ? h('label', { class: 'check-field' },
       h('input', { type: 'checkbox', name: 'bindSession', checked: Boolean(bindCurrentSession) }),
       h('span', {}, '创建后同时绑定到当前会话')) : false;
+    const sched = scheduleControls();
     showDialog('新建飞书任务', operation('创建任务', async (f) => {
       const list = choices[Number(picked.value)];
       const created = await write('/api/feishu/create', { workspace, profile: list.profile, tasklistGuid: list.guid,
-        status: f.get('status'), title: f.get('title'), description: f.get('description'), idempotencyKey });
+        status: f.get('status'), title: f.get('title'), description: f.get('description'), ...sched.read(false), idempotencyKey });
       if (conversationId && f.get('bindSession') && created?.task?.guid) {
         await write('/api/feishu/bind-session', { workspace, profile: list.profile, guid: created.task.guid, tasklistGuid: list.guid, conversationId });
       }
       return created;
     }, finish('飞书任务已创建'), [field('标题', h('input', { name: 'title', maxlength: 300, required: true, autofocus: true })),
-      field('描述', h('textarea', { name: 'description', maxlength: 10000, rows: 4 })), field('项目清单', picked), field('加入分组', status),
+      field('描述', h('textarea', { name: 'description', maxlength: 10000, rows: 4 })),
+      sched.node,
+      field('项目清单', picked), field('加入分组', status),
       bindCheck,
-      h('p', { class: 'muted' }, '新任务默认指派给所选飞书账号本人。')]));
+      h('p', { class: 'muted' }, '新任务默认指派给所选飞书账号本人；设截止时间后默认到点响铃推送。')]));
   }
 
   function openConversation(id) {
@@ -531,9 +620,21 @@
     const status = statusOf(task);
     const tasklistGuid = target.tasklistGuid || task.tasklistGuid;
     const moveTargets = openGroups(tasklistGuid).filter((s) => s !== status);
-    const edit = operation('保存标题和描述', (f) => write('/api/feishu/update', { ...target, title: f.get('title'), description: f.get('description') }), finish('任务已更新'), [
+    const sched = scheduleControls(task);
+    const edit = operation('保存任务修改', (f) => write('/api/feishu/update', {
+      ...target, title: f.get('title'), description: f.get('description'), ...sched.read(true),
+    }), finish('任务已更新'), [
       field('标题', h('input', { name: 'title', value: task.title, maxlength: 300, required: true })),
+      sched.node,
       field('描述', h('textarea', { name: 'description', rows: 5, maxlength: 10000 }, task.description || '')),
+    ]);
+    const decision = task.latestDecision;
+    const decisionForm = operation('落盘 3 行结论', (f) => write('/api/feishu/decision', {
+      ...target, decided: f.get('decided'), why: f.get('why'), nextAction: f.get('nextAction'),
+    }), finish('3 行结论已落盘'), [
+      field('定了什么（结论）', h('input', { name: 'decided', value: decision?.decided || '', maxlength: 500, required: true, placeholder: '一句话拍板结论' })),
+      field('为什么（依据/防推翻）', h('textarea', { name: 'why', rows: 2, maxlength: 500, required: true, placeholder: '核心取舍与约束条件' }, decision?.why || '')),
+      field('下一步唯一动作（下次冷启动跑道）', h('input', { name: 'nextAction', value: decision?.nextAction || '', maxlength: 500, required: true, placeholder: '下次打开直接动手的第一步' })),
     ]);
     const comment = operation('发送飞书评论', (f) => write('/api/feishu/comment', { ...target, content: f.get('content') }), finish('评论已发送'),
       field('评论', h('textarea', { name: 'content', maxlength: 4000, rows: 3, required: true })));
@@ -542,14 +643,24 @@
     const completion = operation(status === 'done' ? '重开任务' : '完成任务', () => write('/api/feishu/complete', { ...target, completed: status !== 'done' }),
       finish(status === 'done' ? '任务已重开' : '任务已完成'));
     const href = safeFeishuUrl(task.url);
+    const decisionCard = decision && h('section', { class: 'decision-card', 'aria-label': '最新结论（3 行）' },
+      h('div', { class: 'decision-card-head' }, '最新结论（3 行）'),
+      h('dl', { class: 'decision-list' },
+        h('div', { class: 'decision-row' }, h('dt', {}, '定了什么'), h('dd', {}, decision.decided)),
+        h('div', { class: 'decision-row' }, h('dt', {}, '为什么'), h('dd', {}, decision.why)),
+        h('div', { class: 'decision-row is-next' }, h('dt', {}, '下一步'), h('dd', {}, decision.nextAction)),
+      ));
+    const bodyDescription = decision ? stripDecisionSection(task.description) : (task.description || '');
     return h('div', {}, h('div', { class: 'task-meta' },
       h('span', { class: 'status-chip', 'data-status': status }, LABELS[status]),
       dueChip(task, true),
       h('span', {}, [task.profileLabel || accountName(task.profile), task.tasklistName].filter(Boolean).join(' / ')),
       href && h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, '在飞书打开')),
-    h('p', { class: 'description' }, task.description || '暂无描述'),
+    decisionCard,
+    (bodyDescription || !decision) && h('p', { class: 'description' }, bodyDescription || '暂无描述'),
     h('details', { open: true }, h('summary', {}, '更新状态'), move, completion),
-    h('details', {}, h('summary', {}, '编辑标题和描述'), edit),
+    h('details', {}, h('summary', {}, decision ? '更新 3 行方案结论' : '记录 3 行方案结论'), decisionForm),
+    h('details', {}, h('summary', {}, '编辑标题、时间提醒与描述'), edit),
     h('details', {}, h('summary', {}, '评论'), comment),
     sessionControls(target, sessions));
   }

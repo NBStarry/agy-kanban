@@ -6,6 +6,7 @@ import path from 'node:path';
 import { getFeishuCachePath } from '../lib/paths.mjs';
 import { bindSession, readBindings } from '../lib/bindings.mjs';
 import {
+  formatDecisionBlock, upsertDecisionInDescription, parseDecisionFromDescription,
   FEISHU_CACHE_TTL_MS,
   safeFeishuErrorCode,
   safeFeishuUrl,
@@ -584,6 +585,21 @@ test('formatFeishuTaskDescription follows standard task template and redacts sec
   assert.ok(!md.includes('mySuperSecretValue99'));
 });
 
+test('decision blocks preserve adjacent sections, redact and reject invalid or oversized content', () => {
+  const d = { decided: '切换\n  原生任务', why: '安全', nextAction: '验证' };
+  const block = formatDecisionBlock(d);
+  assert.equal(block, '## 最新结论（3 行）\n- 定了什么：切换 原生任务\n- 为什么：安全\n- 下一步唯一动作：验证');
+  assert.equal(upsertDecisionInDescription('原文', d), block + '\n\n原文');
+  const old = '前言\n## 最新结论（3 行）\n旧内容\n## 证据\n保留';
+  assert.equal(upsertDecisionInDescription(old, d), '前言\n' + block + '\n\n## 证据\n保留');
+  assert.equal(upsertDecisionInDescription(block, d), block);
+  assert.deepEqual(parseDecisionFromDescription(block.replaceAll('- ', '').replaceAll('：', ': ')), { ...d, decided: '切换 原生任务' });
+  assert.equal(parseDecisionFromDescription(old), null);
+  assert.ok(!upsertDecisionInDescription('password=abcdefghijk', { ...d, why: 'sk-0123456789abcdefgh' }).includes('abcdefgh'));
+  for (const why of [' ', 'x'.repeat(501), 1]) assert.throws(() => formatDecisionBlock({ ...d, why }), { code: 'invalid' });
+  assert.throws(() => upsertDecisionInDescription('x'.repeat(10000), d), { code: 'invalid' });
+});
+
 test('write helpers enforce user and profile, default to own open ID, and patch only the same task/profile', async () => {
   const opts = { dataDir: tmp() };
   const calls = [];
@@ -591,7 +607,8 @@ test('write helpers enforce user and profile, default to own open ID, and patch 
     assert.equal(execOpts.shell, undefined);
     calls.push(args);
     if (args[0] === 'auth') return cb(null, JSON.stringify({ identities: { user: { openId: 'ou_self' } } }), '');
-    if (args[1] === '+create') return cb(null, okUser({ guid: 'g-task', url: 'https://applink.feishu.cn/client/todo/task?guid=g-task' }), '');
+    if (args[1] === 'tasks' && args[2] === 'create') return cb(null, okUser({ guid: 'g-task', url: 'https://applink.feishu.cn/client/todo/task?guid=g-task' }), '');
+    if (args[1] === '+reminder') return cb(null, okUser({}), '');
     if (args[1] === '+tasklist-task-add') return cb(null, okUser({ failed_count: 0 }), '');
     if (args[1] === '+complete') return cb(null, okUser({ status: 'done' }), '');
     if (args[1] === '+reopen') return cb(null, okUser({ status: 'todo' }), '');
@@ -618,8 +635,11 @@ test('write helpers enforce user and profile, default to own open ID, and patch 
   assert.equal(created.kanbanStatus, 'doing');
   assert.equal(created.sectionGuid, 's-doing');
   assert.deepEqual(calls[0], ['auth', 'status', '--json', '--profile', 'team-work']);
-  assert.deepEqual(calls[1], ['task', '+create', '--as', 'user', '--format', 'json', '--profile', 'team-work', '--summary', '实现飞书联动',
-    '--assignee', 'ou_self', '--idempotency-key', 'request-1', '--description', 'Bearer [已脱敏]', '--tasklist-id', 'tl-1', '--due', '1796284800000']);
+  assert.deepEqual(calls[1].slice(0, -1), ['task', 'tasks', 'create', '--as', 'user', '--format', 'json', '--profile', 'team-work', '--params', '{"user_id_type":"open_id"}', '--data']);
+  assert.deepEqual(JSON.parse(calls[1].at(-1)), { summary: '实现飞书联动', client_token: 'request-1', description: 'Bearer [已脱敏]',
+    members: [{ id: 'ou_self', role: 'assignee', type: 'user' }], tasklists: [{ tasklist_guid: 'tl-1' }],
+    due: { timestamp: '1796284800000', is_all_day: false }, reminders: [{ relative_fire_minute: 0 }] });
+  assert.equal(created.reminderMinutes, 0);
   assert.deepEqual(calls[2].slice(-6), ['--tasklist-id', 'tl-1', '--task-id', 'g-task', '--section-guid', 's-doing']);
   assert.equal(readBindings(opts).sessions['conv-1'].kanbanStatus, 'doing');
 
@@ -629,6 +649,7 @@ test('write helpers enforce user and profile, default to own open ID, and patch 
   const comment = await commentFeishuTask({ ...ref, content: '进展：Bearer abcdefghijklmnop1234' }, opts);
   assert.equal(comment.commentId, 'cmt-77');
   assert.equal((await updateFeishuTask({ ...ref, summary: '新标题', description: '', dueTimestamp: 1796284800000 }, opts)).title, '新标题');
+  assert.deepEqual(calls.at(-1), ['task', '+reminder', '--as', 'user', '--format', 'json', '--profile', 'team-work', '--task-id', 'g-task', '--set', '0m']);
   const detail = await getFeishuTask(ref, opts);
   assert.equal(detail.url, '');
   assert.equal(detail.kanbanStatus, 'doing');

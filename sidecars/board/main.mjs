@@ -10,7 +10,7 @@ import { GLOBAL_WORKSPACE, normalizeWorkspaceKey, resolveDataDir, workspaceDispl
 import { findTaskSessions, readBindings } from '../../lib/bindings.mjs';
 import { readRecentActivity } from '../../lib/activity.mjs';
 import { runKanban, KANBAN_STATUS_LABELS } from '../../lib/kanban.mjs';
-import { readFeishuCache, safeFeishuErrorCode, safeFeishuUrl, taskForTasklist } from '../../lib/feishu.mjs';
+import { formatDecisionBlock, readFeishuCache, safeFeishuErrorCode, safeFeishuUrl, taskForTasklist } from '../../lib/feishu.mjs';
 import { createConversationTracker, runAgentapi, isConversationId } from './conversations.mjs';
 
 const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), 'public');
@@ -47,6 +47,7 @@ export function errorStatus(err) {
     case 'invalid': return 400;
     case 'not_found': case 'task_unbound': return 404;
     case 'workspace_unconfigured': case 'section_missing': case 'binding_conflict': return 409;
+    case 'reminder_unconfirmed': return 502;
     case 'lock_timeout': return 503;
     default: return 500;
   }
@@ -123,12 +124,15 @@ function confirm(body) {
 
 export function buildContinuePrompt(task) {
   const url = safeFeishuUrl(task.url);
+  const decision = task.latestDecision ? formatDecisionBlock(task.latestDecision) : '';
+  const description = str(task.description, 2000);
   return [
     '[需求看板] 请查看并继续推进这项飞书任务：',
     task.title || task.guid,
     [task.profileLabel || task.profile, task.tasklistName, KANBAN_STATUS_LABELS[task.kanbanStatus]].filter(Boolean).join(' · '),
     url || ('任务 GUID：' + task.guid),
-    str(task.description, 2000),
+    decision,
+    decision ? description.replace(decision, '').trim() : description,
   ].filter(Boolean).join('\n');
 }
 
@@ -215,6 +219,7 @@ export function createKanbanServer({
     };
   }
 
+  const timing = b => ({ due: b.due, dueTimestamp: b.dueTimestamp, reminderMinutes: b.reminderMinutes });
   const confirmedTask = (action, fields) => (b) => {
     confirm(b);
     return kanban(action, { ...taskTarget(b), ...fields(b) });
@@ -242,7 +247,7 @@ export function createKanbanServer({
       confirm(b);
       return kanban('add', {
         workspace: b.workspace, profile: b.profile, tasklistGuid: b.tasklistGuid,
-        title: b.title, description: b.description, status: b.status, idempotencyKey: b.idempotencyKey,
+        ...timing(b), title: b.title, description: b.description, status: b.status, idempotencyKey: b.idempotencyKey,
       });
     },
     '/api/feishu/move': confirmedTask('move', (b) => {
@@ -255,7 +260,10 @@ export function createKanbanServer({
       return kanban(b.completed ? 'complete' : 'reopen', taskTarget(b));
     },
     '/api/feishu/comment': confirmedTask('comment', (b) => ({ text: b.content ?? b.text })),
-    '/api/feishu/update': confirmedTask('update', (b) => ({ title: b.title, description: b.description })),
+    '/api/feishu/update': confirmedTask('update', (b) => ({ ...timing(b), title: b.title, description: b.description })),
+    '/api/feishu/decision': confirmedTask('decision', b => ({
+      ...timing(b), decided: b.decided, why: b.why, nextAction: b.nextAction, status: b.status,
+    })),
     '/api/feishu/bind-session': sessionAction(false),
     '/api/feishu/unbind-session': sessionAction(true),
     '/api/feishu/send-to-session': async (b) => {
