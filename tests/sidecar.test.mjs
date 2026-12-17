@@ -82,7 +82,7 @@ function runFile(_binary, args, options, callback) {
     case '+tasklist-task-add': task.tasklists[0].section_guid = flag('--section-guid'); data = { failed_count: 0 }; break;
     case '+complete': task.completed_at = '1672531200000'; data = { status: 'done' }; break;
     case '+reopen': task.completed_at = '0'; data = { status: 'todo' }; break;
-    case '+comment': assert.match(flag('--content'), /^(mock note$|## 最新结论)/); data = { comment_id: 'mock-comment' }; break;
+    case '+comment': assert.match(flag('--content'), /^(mock note$|【最新结论】|## 最新结论)/); data = { comment_id: 'mock-comment' }; break;
     default: throw new Error('Unhandled mock CLI: ' + command);
   }
   return result({ ok: true, identity: 'user', data });
@@ -199,7 +199,7 @@ test('sidecar forwards deadlines and requires an explicit confirmed decision tar
   assert.deepEqual(result.task.latestDecision, decision);
   assert.equal(result.task.due, null);
   await mutate('/api/feishu/send-to-session', { ...ref, conversationId: CONV_B });
-  assert.match(sends.at(-1).args[2], /定了什么：分批.*为什么：降低风险.*下一步唯一动作：验证首批/s);
+  assert.match(sends.at(-1).args[2], /定了什么：分批.*为什么：降低风险.*下一步：验证首批/s);
   await mutate('/api/feishu/unbind-session', { ...ref, conversationId: CONV_B });
 });
 

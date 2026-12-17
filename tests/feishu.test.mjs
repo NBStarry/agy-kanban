@@ -585,15 +585,31 @@ test('formatFeishuTaskDescription follows standard task template and redacts sec
   assert.ok(!md.includes('mySuperSecretValue99'));
 });
 
+test('decision updates upgrade legacy blocks without consuming text or accumulating blank lines', () => {
+  const legacy = '## 最新结论（3 行）\r\n- 定了什么: 旧方案\r\n- 为什么：兼容\r\n- 下一步唯一动作: 验证';
+  const before = { decided: '旧方案', why: '兼容', nextAction: '验证' };
+  const after = { ...before, decided: '新方案' };
+  assert.deepEqual(parseDecisionFromDescription(legacy), before);
+  for (const [separator, body] of [
+    ['\r\n  \r\n\r\n', '要做什么：\n1. 保留正文\n\n怎么验收：\n核对结果'],
+    ['\n', '要做什么：\n1. 保留正文'], ['\n', '【验收】\n保留'], ['\n', '## 证据\n保留'],
+  ]) {
+    const upgraded = upsertDecisionInDescription(legacy + separator + body, after);
+    assert.equal(upgraded, formatDecisionBlock(after) + '\n\n' + body);
+    assert.equal(upsertDecisionInDescription(upgraded, after), upgraded);
+    assert.deepEqual(parseDecisionFromDescription(upgraded), after);
+  }
+});
+
 test('decision blocks preserve adjacent sections, redact and reject invalid or oversized content', () => {
   const d = { decided: '切换\n  原生任务', why: '安全', nextAction: '验证' };
   const block = formatDecisionBlock(d);
-  assert.equal(block, '## 最新结论（3 行）\n- 定了什么：切换 原生任务\n- 为什么：安全\n- 下一步唯一动作：验证');
+  assert.equal(block, '【最新结论】\n定了什么：切换 原生任务\n为什么：安全\n下一步：验证');
   assert.equal(upsertDecisionInDescription('原文', d), block + '\n\n原文');
   const old = '前言\n## 最新结论（3 行）\n旧内容\n## 证据\n保留';
   assert.equal(upsertDecisionInDescription(old, d), '前言\n' + block + '\n\n## 证据\n保留');
   assert.equal(upsertDecisionInDescription(block, d), block);
-  assert.deepEqual(parseDecisionFromDescription(block.replaceAll('- ', '').replaceAll('：', ': ')), { ...d, decided: '切换 原生任务' });
+  assert.deepEqual(parseDecisionFromDescription(block), { ...d, decided: '切换 原生任务' });
   assert.equal(parseDecisionFromDescription(old), null);
   assert.ok(!upsertDecisionInDescription('password=abcdefghijk', { ...d, why: 'sk-0123456789abcdefgh' }).includes('abcdefgh'));
   for (const why of [' ', 'x'.repeat(501), 1]) assert.throws(() => formatDecisionBlock({ ...d, why }), { code: 'invalid' });

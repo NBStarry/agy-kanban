@@ -253,6 +253,7 @@ test('decision writes bound description then comment; reminders update independe
   const cached = readFeishuCache(opts).tasks.find(task => task.guid === GUID);
   assert.deepEqual(cached.latestDecision, decision);
   assert.equal(cached.reminderMinutes, 15);
+  assert.equal(comments[0], '【最新结论】\n定了什么：用缓存\n为什么：离线\n下一步：复测');
   assert.equal(result.task.description, comments[0] + '\n\n## 证据\n内容');
   assert.equal(result.comment.commentId, '1');
   assert.equal(calls.at(-1)[1], '+comment');

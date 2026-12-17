@@ -240,19 +240,113 @@
       h('div', { class: 'stack' }, items.length ? items.map((item) => card(item, false)) : empty()));
   }
 
-  const DECISION_SECTION_RE = /^## 最新结论（3 行）[ \t]*\r?$(?:[\s\S]*?)(?=^## |(?![\s\S]))/m;
+  const DECISION_SECTION_RE = /^(?:【最新结论】|## 最新结论（3 行）)[ \t]*\r?$(?:\r?\n(?!## |【|[ \t]*\r?$).*){0,3}/m;
+  const PLAIN_HEADING_RE = /^(?:【([^】]+)】[：:]?|((?:要做什么|怎么验收|验收条件|验收标准|需求摘要|需求背景|背景说明|当前推进|下一步|补充说明))[：:])$/;
 
   function stripDecisionSection(description = '') {
     return String(description || '').replace(DECISION_SECTION_RE, '').trim();
   }
 
-  function cardExcerpt(description = '', hasDecision = false) {
-    const source = hasDecision ? stripDecisionSection(description) : description;
-    return source.split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line && !/^#{1,6}(\s|$)/.test(line))
-      .map((line) => line.replace(/^(?:[-*+]\s+)?(?:\[[ xX]\]|[☐☑☒])\s*/, '').trim())
-      .filter(Boolean).join(' ');
+  function cleanInlineMarkdown(line = '') {
+    return String(line)
+      .replace(/\[([^\]]+)\]\((?:https?:\/\/[^)\s]+)\)/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/`|\*\*/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function isSectionHeading(line = '') {
+    const trimmed = line.trim();
+    return /^#{1,6}(\s|$)/.test(trimmed) || PLAIN_HEADING_RE.test(trimmed);
+  }
+
+  function cardExcerptLines(description = '', hasDecision = false) {
+    const source = hasDecision ? stripDecisionSection(description) : String(description || '');
+    const out = [];
+    for (const raw of source.split(/\r?\n/)) {
+      const trimmed = raw.trim();
+      if (!trimmed || isSectionHeading(trimmed)) continue;
+      const cleaned = cleanInlineMarkdown(
+        trimmed
+          .replace(/^(?:[-*+•]\s+)?(?:\[[ xX]\]|[☐☑☒])\s*/, '')
+          .replace(/^[-*+•]\s+/, ''),
+      );
+      if (cleaned) out.push(cleaned);
+      if (out.length >= 2) break;
+    }
+    return out;
+  }
+
+  function renderInline(text) {
+    const nodes = [];
+    const re = /\*\*([^*]+)\*\*|`([^`]+)`|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) nodes.push(text.slice(last, m.index));
+      if (m[1] !== undefined) nodes.push(h('strong', {}, m[1]));
+      else if (m[2] !== undefined) nodes.push(h('code', { class: 'inline-code' }, m[2]));
+      else if (m[3] !== undefined) nodes.push(m[3]);
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) nodes.push(text.slice(last));
+    return nodes.length ? nodes : [text];
+  }
+
+  function renderDescription(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return h('p', { class: 'description' }, '暂无描述');
+    const blocks = [];
+    let listEl = null;
+    const flushList = () => {
+      if (listEl) {
+        blocks.push(listEl);
+        listEl = null;
+      }
+    };
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        flushList();
+        continue;
+      }
+      const mdHead = /^#{1,6}\s+(.+)$/.exec(trimmed);
+      const plainHead = !mdHead && PLAIN_HEADING_RE.exec(trimmed);
+      if (mdHead || plainHead) {
+        flushList();
+        const headingText = mdHead ? cleanInlineMarkdown(mdHead[1]) : (plainHead[1] || plainHead[2]);
+        blocks.push(h('h4', { class: 'desc-heading' }, headingText));
+        continue;
+      }
+      const checkMatch = /^(?:[-*+•]\s+)?(\[[ xX]\]|[☐☑☒])\s*(.+)$/.exec(trimmed);
+      const bulletMatch = !checkMatch && /^[-*+•]\s+(.+)$/.exec(trimmed);
+      const numMatch = !checkMatch && !bulletMatch && /^(\d+[.)、])\s*(.+)$/.exec(trimmed);
+      if (checkMatch || bulletMatch || numMatch) {
+        if (!listEl) listEl = h('ul', { class: 'desc-list' });
+        if (checkMatch) {
+          const checked = /^\[[xX]\]$|[☑☒]/.test(checkMatch[1]);
+          listEl.append(h('li', { class: checked ? 'desc-item is-checked' : 'desc-item' },
+            h('span', { class: 'desc-mark', 'aria-hidden': 'true' }, checked ? '☑' : '☐'),
+            h('span', { class: 'desc-text' }, renderInline(checkMatch[2]))));
+        } else if (bulletMatch) {
+          listEl.append(h('li', { class: 'desc-item' },
+            h('span', { class: 'desc-mark', 'aria-hidden': 'true' }, '•'),
+            h('span', { class: 'desc-text' }, renderInline(bulletMatch[1]))));
+        } else {
+          listEl.append(h('li', { class: 'desc-item' },
+            h('span', { class: 'desc-mark', 'aria-hidden': 'true' }, numMatch[1]),
+            h('span', { class: 'desc-text' }, renderInline(numMatch[2]))));
+        }
+        continue;
+      }
+      flushList();
+      blocks.push(h('p', { class: 'desc-para' }, renderInline(trimmed)));
+    }
+    flushList();
+    return h('div', { class: 'description-rich' }, blocks);
   }
 
   function reminderLabel(task) {
@@ -418,19 +512,22 @@
     const key = task.profile + '|' + task.guid;
     const busy = toggling.has(key);
     const decision = task.latestDecision;
-    const excerpt = cardExcerpt(task.description, Boolean(decision));
+    const excerptLines = decision ? [] : cardExcerptLines(task.description, false);
+    const showProfile = scope === 'all' || (scope === 'workspace' && !state.mapping)
+      || (scope === 'session' && task.profile && task.profile !== state.sessionBinding?.profile);
     const actionLabel = busy ? (isDone ? '重开中…' : '完成中…') : (isDone ? '↺ 重开' : '✓ 完成');
     return h('article', { class: 'card', 'data-status': status },
       h('h3', {}, button(task.title || '未命名任务', (event) => openTask(task, event.currentTarget), { class: 'card-title', 'data-task-key': key })),
+      decision?.decided && h('p', { class: 'decision-summary', title: '定了什么：' + decision.decided }, '已定：' + decision.decided),
       decision?.nextAction && h('p', { class: 'decision-next', title: '定了什么：' + decision.decided + '\n为什么：' + decision.why },
         h('span', { class: 'decision-next-tag' }, '▶ 下一步'),
         h('span', { class: 'decision-next-text' }, decision.nextAction)),
-      excerpt && h('p', { class: 'excerpt' }, excerpt),
+      excerptLines.length > 0 && h('div', { class: 'excerpt-lines' }, excerptLines.map((line) => h('p', { class: 'excerpt-line' }, line))),
       h('div', { class: 'card-meta' }, [
         aux && h('span', { class: 'status-chip' }, LABELS[status]),
         dueChip(task),
         h('span', {}, task.tasklistName || '未分配清单'),
-        (scope !== 'workspace' || !state.mapping) && h('span', {}, task.profileLabel || accountName(task.profile)),
+        showProfile && h('span', {}, task.profileLabel || accountName(task.profile)),
         Boolean(task.sessions?.length) && h('span', { class: 'session-chip' }, task.sessions.length + ' 个关联会话'),
         button(actionLabel, (event) => toggleComplete(task, event), {
           class: isDone ? 'card-action is-done' : 'card-action',
@@ -657,7 +754,7 @@
       h('span', {}, [task.profileLabel || accountName(task.profile), task.tasklistName].filter(Boolean).join(' / ')),
       href && h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, '在飞书打开')),
     decisionCard,
-    (bodyDescription || !decision) && h('p', { class: 'description' }, bodyDescription || '暂无描述'),
+    (bodyDescription || !decision) && renderDescription(bodyDescription),
     h('details', { open: true }, h('summary', {}, '更新状态'), move, completion),
     h('details', {}, h('summary', {}, decision ? '更新 3 行方案结论' : '记录 3 行方案结论'), decisionForm),
     h('details', {}, h('summary', {}, '编辑标题、时间提醒与描述'), edit),

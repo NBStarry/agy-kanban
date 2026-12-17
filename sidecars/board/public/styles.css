@@ -99,6 +99,9 @@ textarea {resize: vertical}
 .card-title:focus-visible {outline: 2px solid var(--kb-primary); outline-offset: 2px}
 .card[data-status=done] .card-title {color: var(--kb-muted); text-decoration: line-through; text-decoration-thickness: 1px}
 .card .excerpt {color: var(--kb-muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere; font-size: 13px; margin-top: 2px}
+.excerpt-lines {display: grid; gap: 3px; margin-top: 5px}
+.excerpt-line {color: var(--kb-muted); font-size: 12.5px; line-height: 1.5; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere}
+.decision-summary {color: var(--kb-muted); font-size: 12.5px; line-height: 1.45; margin-top: 4px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis}
 .decision-next {display: flex; align-items: baseline; gap: 6px; margin-top: 6px; padding: 5px 8px; border-radius: 6px; border-inline-start: 3px solid var(--kb-doing); background: color-mix(in srgb, var(--kb-doing) 7%, var(--kb-panel)); font-size: 12.5px; line-height: 1.45}
 .decision-next-tag {flex: none; font-size: 11.5px; font-weight: 700; color: var(--kb-doing)}
 .decision-next-text {color: var(--kb-ink); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere}
@@ -141,6 +144,16 @@ textarea {resize: vertical}
 .form-actions {display: flex; flex-wrap: wrap; gap: 8px}
 .field-error:empty {display: none}
 .description {white-space: pre-wrap; padding: 10px 0; color: var(--kb-muted)}
+.description-rich {display: grid; gap: 6px; padding: 10px 0; font-size: 13.5px; line-height: 1.6; color: var(--kb-ink)}
+.desc-heading {margin: 6px 0 0; font-size: 12.5px; font-weight: 700; color: var(--kb-muted); letter-spacing: .01em}
+.desc-heading:first-child {margin-top: 0}
+.desc-para {color: var(--kb-ink); overflow-wrap: anywhere}
+.desc-list {margin: 0; padding: 0; list-style: none; display: grid; gap: 4px}
+.desc-item {display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; align-items: baseline}
+.desc-item.is-checked .desc-text {color: var(--kb-muted); text-decoration: line-through}
+.desc-mark {color: var(--kb-muted); font-size: 12.5px; min-width: 14px}
+.desc-text {overflow-wrap: anywhere}
+.inline-code {font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, var(--kb-todo) 12%, var(--kb-panel)); color: var(--kb-ink)}
 .task-meta, .session-row {display: flex; align-items: center; flex-wrap: wrap; gap: 8px}
 .session-row {justify-content: space-between}
 .dialog-body .session-row .form {margin-bottom: 0}
