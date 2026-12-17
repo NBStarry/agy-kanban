@@ -823,6 +823,52 @@ test('project refresh preserves other lists and tenants without renewing broad c
   assert.deepEqual((await loadFeishuWorkspace({ ...alpha, runFile: offline }, opts)).tasks.map(t => t.guid), ['new']);
 });
 
+test('description writes restore literal newlines only in single-line text and validate original length', async () => {
+  const opts = { dataDir: tmp() };
+  const sent = [];
+  const runFile = (_bin, args, _options, cb) => {
+    const description = args[1] === '+create' ? args[args.indexOf('--description') + 1] : JSON.parse(args.at(-1)).task.description;
+    sent.push(description);
+    cb(null, okUser({ task: { guid: 'task', status: 'todo', summary: '标题', description } }), '');
+  };
+  const ref = { profile: 'p', guid: 'task', runFile };
+  const create = { ...ref, summary: '标题', assignee: 'ou_self' };
+  const paths = 'C:\\new D:\\work\\notes';
+  const mixed = '首行\n保留字面量\\n';
+  for (const [description, expected] of [
+    ['摘要。\\n\\n定位：\\n1. ' + paths, '摘要。\n\n定位：\n1. ' + paths],
+    ['Path:\\n' + paths, 'Path:\n' + paths], [mixed, mixed],
+  ]) {
+    assert.equal((await createFeishuTask({ ...create, description }, opts)).description, expected);
+    assert.equal((await updateFeishuTask({ ...ref, description }, opts)).description, expected);
+    assert.deepEqual(sent.splice(0), [expected, expected]);
+  }
+  const oversized = '文'.repeat(9999) + '\\n';
+  await assert.rejects(createFeishuTask({ ...create, description: oversized }, opts), { code: 'invalid' });
+  await assert.rejects(updateFeishuTask({ ...ref, description: oversized }, opts), { code: 'invalid' });
+  assert.equal(sent.length, 0);
+});
+
+test('legacy single-line descriptions recover decision fields on cache and API reads without rewriting the cache', async () => {
+  const opts = { dataDir: tmp() };
+  const decision = { decided: '提前提醒', why: '避免遗漏', nextAction: '验证' };
+  const expected = formatDecisionBlock(decision) + '\n\n要做什么：\n验证';
+  const description = expected.replaceAll('\n', '\\n');
+  const ref = { profile: 'p', guid: 'legacy' };
+  const file = getFeishuCachePath(opts);
+  const original = JSON.stringify({ fetchedAt: 1, tasks: [{ ...ref, title: '标题', description }] });
+  fs.writeFileSync(file, original);
+  const runFile = (_bin, args, _options, cb) => {
+    assert.deepEqual(args.slice(0, 3), ['task', 'tasks', 'get']);
+    cb(null, okUser({ task: { guid: ref.guid, status: 'todo', summary: '标题', description } }), '');
+  };
+  for (const task of [readFeishuCache(opts).tasks[0], await getFeishuTask({ ...ref, runFile }, opts)]) {
+    assert.equal(task.description, expected);
+    assert.deepEqual(task.latestDecision, decision);
+  }
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+});
+
 test('create and update pass through 10000-character descriptions and reject 10001 locally', async () => {
   const opts = { dataDir: tmp() };
   const description = '文'.repeat(10000);

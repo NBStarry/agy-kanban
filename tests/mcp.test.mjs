@@ -158,7 +158,11 @@ test('stdio MCP handshake, listed tools, notifications and Content-Length framin
     assert.ok(init.result.capabilities.tools);
     server.notify('notifications/initialized', {});
     assert.deepEqual((await server.request('ping')).result, {});
-    assert.deepEqual((await server.request('tools/list')).result.tools.map(t => t.name).sort(), [
+    const listed = (await server.request('tools/list')).result.tools;
+    const addSchema = listed.find(tool => tool.name === 'kanban_add').inputSchema;
+    assert.deepEqual(addSchema.required, ['title']);
+    for (const key of ['decided', 'why', 'nextAction']) assert.equal(addSchema.properties[key].maxLength, 500);
+    assert.deepEqual(listed.map(t => t.name).sort(), [
       'kanban_add', 'kanban_bind_session', 'kanban_block', 'kanban_brief', 'kanban_complete', 'kanban_decision', 'kanban_feishu_tasks', 'kanban_get',
       'kanban_list', 'kanban_note', 'kanban_remind', 'kanban_reopen', 'kanban_review', 'kanban_start', 'kanban_update', 'kanban_workspace_config',
     ]);
@@ -376,6 +380,25 @@ test('an existing list with only a default group gets new groups on first move',
   assert.deepEqual(changeCalls.map(argv => argv[1] === 'sections'
     ? JSON.parse(argv[argv.indexOf('--data') + 1]).name : argv[argv.indexOf('--section-guid') + 1]),
   ['进行中', 'sec-doing', '待验收', 'sec-review', 'sec-todo']);
+});
+
+test('add requires a complete decision and includes it in the initial task without a second write', async t => {
+  const { call, calls, opts } = fixture(t);
+  const args = { title: '整理提醒', workspace: ROUTED, description: '摘要。\\n\\n问题定位：\\n1. 漏提醒' };
+  const decision = { decided: '提前提醒', why: '避免遗漏', nextAction: '明天验证' };
+  for (const partial of [{ decided: '提前提醒' }, { why: '避免遗漏', nextAction: '明天验证' }]) {
+    await call('add', { ...args, ...partial }, /^invalid:.*decided.*why.*nextAction.*同时提供/);
+  }
+  await call('add', { ...args, ...decision, description: '文'.repeat(10000) }, /^invalid:.*10000/);
+  assert.equal(calls.length, 0);
+  const { task } = await call('add', { ...args, ...decision });
+  const expected = '【最新结论】\n定了什么：提前提醒\n为什么：避免遗漏\n下一步：明天验证\n\n摘要。\n\n问题定位：\n1. 漏提醒';
+  const create = calls.find(argv => argv[1] === '+create');
+  assert.equal(create[create.indexOf('--description') + 1], expected);
+  assert.equal(task.description, expected);
+  assert.deepEqual(task.latestDecision, decision);
+  assert.deepEqual(readFeishuCache(opts).tasks.find(row => row.guid === task.guid).latestDecision, decision);
+  assert.ok(!calls.some(argv => argv[1] === '+comment' || argv[2] === 'patch'));
 });
 
 test('create and update send 10,000 description characters without truncation', async t => {

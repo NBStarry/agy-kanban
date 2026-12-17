@@ -248,6 +248,7 @@ export function createKanbanServer({
       return kanban('add', {
         workspace: b.workspace, profile: b.profile, tasklistGuid: b.tasklistGuid,
         ...timing(b), title: b.title, description: b.description, status: b.status, idempotencyKey: b.idempotencyKey,
+        decided: b.decided, why: b.why, nextAction: b.nextAction,
       });
     },
     '/api/feishu/move': confirmedTask('move', (b) => {

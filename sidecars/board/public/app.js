@@ -243,8 +243,14 @@
   const DECISION_SECTION_RE = /^(?:【最新结论】|## 最新结论（3 行）)[ \t]*\r?$(?:\r?\n(?!## |【|[ \t]*\r?$).*){0,3}/m;
   const PLAIN_HEADING_RE = /^(?:【([^】]+)】[：:]?|((?:要做什么|怎么验收|验收条件|验收标准|需求摘要|需求背景|背景说明|当前推进|下一步|补充说明))[：:])$/;
 
+  function normalizeNewlines(text = '') {
+    const raw = String(text || '');
+    if (raw.includes('\n') || !raw.includes('\\n')) return raw;
+    return raw.replace(/(?:\b|(?<=\\n))[A-Za-z]:\\[^\s，。；]*|\\n/g, (part) => (part === '\\n' ? '\n' : part));
+  }
+
   function stripDecisionSection(description = '') {
-    return String(description || '').replace(DECISION_SECTION_RE, '').trim();
+    return normalizeNewlines(description).replace(DECISION_SECTION_RE, '').trim();
   }
 
   function cleanInlineMarkdown(line = '') {
@@ -264,7 +270,7 @@
   }
 
   function cardExcerptLines(description = '', hasDecision = false) {
-    const source = hasDecision ? stripDecisionSection(description) : String(description || '');
+    const source = hasDecision ? stripDecisionSection(description) : normalizeNewlines(description);
     const out = [];
     for (const raw of source.split(/\r?\n/)) {
       const trimmed = raw.trim();
@@ -297,7 +303,7 @@
   }
 
   function renderDescription(text) {
-    const raw = String(text || '').trim();
+    const raw = normalizeNewlines(text).trim();
     if (!raw) return h('p', { class: 'description' }, '暂无描述');
     const blocks = [];
     let listEl = null;

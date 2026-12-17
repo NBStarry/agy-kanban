@@ -36,7 +36,7 @@ const tasklist = { tasklistGuid: S('飞书任务清单 GUID，用于限制清单
 const ref = { ...project, ...tasklist, profile, guid: S('飞书任务 GUID 或 HTTPS 任务 applink；省略则用当前会话绑定。') };
 const copyRule = '用人能看懂的纯文本，不用 Markdown，不堆代码、工具名、字段或账号 ID。';
 const fields = { title: S('用短句概括预期效果。' + copyRule),
-  description: S('只写问题、预期效果和验收方法，一般 3–6 行、200 字以内，允许清空。' + copyRule) };
+  description: S('只写问题、预期效果和验收方法，一般 3–6 行、200 字以内，允许清空。分段使用真实换行，不写字面量 \\n。' + copyRule) };
 const note = { note: S('进展、交付证据或总结，作为飞书任务评论'), nextStep: S('下一步，写入评论') };
 const binding = B('是否绑定当前会话；MCP 默认绑定（有 conversationId 时）。');
 const schedule = {
@@ -48,6 +48,9 @@ const schedule = {
 const reschedule = { ...schedule, due: { ...schedule.due, type: ['string', 'integer', 'null'],
   description: schedule.due.description + '，null 清空截止和提醒' } };
 const decisionField = label => S(label + '，只写一句话。' + copyRule, { minLength: 1, maxLength: 500 });
+const decisionFields = {
+  decided: decisionField('定了什么'), why: decisionField('为什么'), nextAction: decisionField('下一步'),
+};
 const tools = [
   ['brief', '查看当前项目状态概览、当前会话绑定和侧栏链接；仅工作区未匹配飞书账号时才列出账号请求确认。', { ...project, refresh: B('强制刷新'), includeDoneRecent: { type: 'integer', minimum: 0, maximum: 10 } }],
   ['list', '列出飞书任务，默认当前项目，可切换全部或指定账号；支持清单、状态与关键词筛选。', {
@@ -56,9 +59,9 @@ const tools = [
     statuses: { type: 'array', items: status }, query: S('关键词'), refresh: B('强制刷新'), limit: { type: 'integer', minimum: 1, maximum: 5000 },
   }],
   ['get', '查看飞书任务详情和关联会话。', ref],
-  ['add', '用纯文本登记已明确的需求到当前项目飞书清单（清单缺失时按项目名自动创建并初始化分组，无需用户确认）；缺省负责人为当前账号本人，start=true 直接进入进行中。', {
+  ['add', '用纯文本登记已明确的需求到当前项目飞书清单（清单缺失时按项目名自动创建并初始化分组，无需用户确认）；缺省负责人为当前账号本人，start=true 直接进入进行中。建议同时提供三行结论。', {
     ...project, ...tasklist, profile, ...fields, assigneeOpenId: S('负责人 open_id；默认自己'),
-    ...schedule,
+    ...schedule, ...decisionFields,
     idempotencyKey: S('同一次新建重试时重用的幂等键'), start: B('立即开工'),
     status: { type: 'string', enum: KANBAN_STATUSES.filter(s => s !== 'done') }, bindSession: binding,
   }, ['title']],
@@ -75,7 +78,7 @@ const tools = [
   }],
   ['decision', '用三句通俗的纯文本更新任务描述中的最新结论，并同步追加飞书评论。', {
     ...ref, ...reschedule, status: { type: 'string', enum: KANBAN_STATUSES.filter(s => s !== 'done') },
-    decided: decisionField('定了什么'), why: decisionField('为什么'), nextAction: decisionField('下一步'),
+    ...decisionFields,
   }, ['decided', 'why', 'nextAction']],
   ['bind_session', '显式绑定或解绑指定会话；unlink=true 时不修改飞书任务。', { ...ref, unlink: B('解除绑定') }, ['conversationId']],
   ['workspace_config', '只查看工作区映射可省略 profile、清单与 initialize。账号已确定时可直接按项目名 initialize=true 自动创建缺失清单与分组，无需用户确认；仅工作区未命中默认账号规则时才需先向用户确认飞书 profile。', {
@@ -124,6 +127,7 @@ async function handle(message) {
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'agy-kanban', title: '需求看板', version: VERSION },
         instructions: '飞书任务是唯一真源。对话确立明确的开发/工程需求时，查重后主动调用 kanban_add（start=true）自动建/复用本项目飞书清单并绑定会话，无需询问确认；仅当工作区未匹配任何默认飞书账号时先向用户确认账号。' +
+          '工程任务用 kanban_add 时建议同时传 decided、why、nextAction，各用一句人话。description 使用真实换行，不要写字面量 \\n。' +
           '一次性待办或约定当场 kanban_remind，默认到点提醒，不覆盖主任务；无工作区或未匹配用 cli_aa8b0bc29a781cd4/随手提醒，工作可指定 jushen-team；多人占时会议用 lark-calendar。' +
           '明确拍板、阶段收口或要求压 3 行/落卡片时，给出定了什么、为什么、下一步，调用 kanban_decision。只写飞书，点名文档才另贴；发散讨论不写。' +
           '任务标题、描述和三行结论：' + copyRule,
