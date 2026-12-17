@@ -299,6 +299,37 @@ test('session scope projects exactly its bound profile/list and refreshes only t
   assert.equal(readBindings(opts).sessions[CONV_B].taskGuid, taskGuid);
 });
 
+test('session view keeps newest open tasks first and tolerates a failed historical task', async () => {
+  const conversationId = 'cccccccc-1111-2222-3333-444444444444';
+  const fields = { conversationId, scope: 'session', workspace: WS };
+  const bind = taskGuid => bindSession(conversationId, { profile: PROFILE, taskGuid, tasklistGuid: LIST, workspaceKey: WS }, opts);
+  await bindSession(conversationId, { profile: 'mock-beta', taskGuid: 'mock-done', tasklistGuid: 'bound-beta' }, opts);
+  await bind('mock-backlog');
+  await bind('mock-review');
+  await bind('mock-done');
+  const all = await ok('/api/feishu/refresh', fields);
+  assert.equal(all.total, 4);
+  assert.equal(all.sessionBinding.taskGuid, 'mock-done');
+  assert.deepEqual(all.tasks.map(task => [task.profile, task.guid]), [
+    [PROFILE, 'mock-review'], [PROFILE, 'mock-backlog'], [PROFILE, 'mock-done'], ['mock-beta', 'mock-done'],
+  ]);
+  assert.ok(all.tasks.every(t => t.sessions.some(s => s.conversationId === conversationId)));
+  // A detail refresh does not expand an existing workspace snapshot. Seed a complete cache explicitly.
+  writeFeishuCache({ ...readFeishuCache(opts), tasks: all.tasks }, opts);
+  const offset = calls.length;
+  const cached = await state(fields);
+  assert.equal(calls.length, offset, 'complete cache serves every binding without CLI reads');
+  assert.equal(cached.fromCache, true);
+  assert.deepEqual(cached.tasks.map(t => t.guid), all.tasks.map(t => t.guid));
+  try {
+    sessionGetFailure = 'authorization';
+    const partial = await ok('/api/feishu/refresh', fields);
+    assert.equal(partial.total, 3);
+    assert.deepEqual(partial.tasks.map(t => t.guid), ['mock-review', 'mock-backlog', 'mock-done']);
+    assert.doesNotMatch(JSON.stringify(partial), /PRIVATE_CLI_DETAIL/);
+  } finally { sessionGetFailure = undefined; }
+});
+
 describe('conversation tracker', () => {
   test('lsBaseUrl only accepts loopback addresses', () => {
     assert.equal(conv.lsBaseUrl('127.0.0.1:5387'), 'http://127.0.0.1:5387');

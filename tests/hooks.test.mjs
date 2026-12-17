@@ -7,8 +7,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { bindSession, readBindings, saveWorkspaceBinding, updateTaskSessions } from '../lib/bindings.mjs';
 import { writeFeishuCache } from '../lib/feishu.mjs';
-import { readRecentActivity, hasInjectedSession } from '../lib/activity.mjs';
-import { formatResumeBrief } from '../scripts/hook-runner.mjs';
+import { readRecentActivity, hasInjectedSession, recordBoundTurn, recordUnboundTurn } from '../lib/activity.mjs';
+import { formatResumeBrief, runHook as invokeHook } from '../scripts/hook-runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUNNER = path.join(ROOT, 'scripts', 'hook-runner.mjs');
@@ -146,6 +146,80 @@ test('PreInvocation deduplicates visibility but surfaces acceptance without chan
   assert.equal(readBindings({ dataDir }).sessions.session.lastNotifiedKey, '');
 });
 
+test('bound turn state resets by key, respects six-hour intervals and stays separate and bounded', t => {
+  const opts = { dataDir: tmp(t) };
+  const now = Date.parse('2026-12-17T10:00:00Z');
+  const sixHours = 6 * 3600_000;
+  const turn = (status, offset = 0) => recordBoundTurn('c', 'p:g:' + status, { status, boundAt: now, nowMs: now + offset }, opts);
+  assert.equal(turn('review', sixHours - 1).shouldNudge, false);
+  assert.equal(turn('review', sixHours).shouldNudge, true);
+  assert.deepEqual(turn('doing'), { turns: 1, shouldNudge: false });
+  assert.equal(turn('doing', sixHours).shouldNudge, true);
+  assert.equal(turn('doing', 2 * sixHours - 1).shouldNudge, false);
+  assert.equal(turn('doing', 2 * sixHours).shouldNudge, true);
+  assert.equal(turn('done', sixHours).shouldNudge, false);
+  assert.equal(turn('done', sixHours).shouldNudge, false);
+  assert.equal(turn('done', sixHours).shouldNudge, true);
+  assert.equal(turn('done', 2 * sixHours).shouldNudge, true);
+  recordUnboundTurn('unbound', {}, opts);
+  assert.equal(turn('done', 2 * sixHours).turns, 5);
+  for (let i = 1; i <= 201; i++) recordBoundTurn('id-' + i, 'p:g:todo', { nowMs: now + 3 * sixHours + i, status: 'todo' }, opts);
+  const state = JSON.parse(fs.readFileSync(path.join(opts.dataDir, 'hook-state.json'), 'utf8'));
+  assert.equal(Object.keys(state.bound).length, 200);
+  assert.equal(state.bound['id-1'], undefined);
+  assert.equal(state.turns.unbound.count, 1);
+  assert.deepEqual(fs.readdirSync(opts.dataDir), ['hook-state.json']);
+  assert.equal(recordBoundTurn('bad', 'p:g:doing', {}, { dataDir: path.join(opts.dataDir, 'hook-state.json') }).shouldNudge, false);
+});
+
+test('PreInvocation counts only quiet user turns and nudges review/done on 3 and 11, doing on 12', async t => {
+  const opts = { dataDir: tmp(t) };
+  for (const status of ['review', 'doing', 'done']) {
+    const turn = async (lastUserInput = '继续', invocationNum = 0) => {
+      const output = await invokeHook('PreInvocation', base(status, { lastUserInput, invocationNum }), opts);
+      return message({ output }) || '';
+    };
+    await bindSession(status, { ...binding, kanbanStatus: status }, opts);
+    if (status !== 'done') assert.match(await turn(), /本会话绑定的飞书任务/);
+    const snapshot = readBindings(opts).sessions[status];
+    assert.equal(snapshot.lastNotifiedKey, snapshot.tasks[0].lastNotifiedKey);
+    for (let i = 1; i <= 13; i++) {
+      if (i === 3) {
+        assert.equal(await turn('继续', 1), '');
+        const acceptance = await turn('验收通过');
+        if (status !== 'done') assert.match(acceptance, /可能的验收表达/);
+        assert.doesNotMatch(acceptance, /漂移核对|锚定/);
+      }
+      const text = await turn();
+      if (status === 'doing' && i === 12) assert.match(text, /需求看板锚定.*kanban_add.*kanban_decision/);
+      else if (status !== 'doing' && (i === 3 || i === 11)) {
+        assert.match(text, status === 'done' ? /漂移核对.*已完成.*kanban_add/ : /漂移核对.*待验收.*kanban_add.*kanban_start/);
+      } else assert.equal(text, '');
+    }
+    assert.deepEqual(readBindings(opts).sessions[status], snapshot);
+  }
+});
+
+test('old notified review and doing bindings nudge immediately and SessionStart counts secondary open tasks', async t => {
+  const opts = { dataDir: tmp(t) };
+  for (const status of ['review', 'doing']) {
+    await bindSession(status, { ...binding, taskGuid: 'older' }, opts);
+    await bindSession(status, { ...binding, kanbanStatus: status }, opts);
+    const file = path.join(opts.dataDir, 'bindings.json');
+    const data = readBindings(opts);
+    const record = data.sessions[status];
+    record.boundAt = record.tasks[0].boundAt = new Date(Date.now() - 7 * 3600_000).toISOString();
+    record.lastNotifiedKey = record.tasks[0].lastNotifiedKey = 'team:task-1:' + status;
+    fs.writeFileSync(file, JSON.stringify(data));
+    const turn = () => invokeHook('PreInvocation', base(status, { invocationNum: 0, lastUserInput: '继续' }), opts);
+    assert.match(message({ output: await turn() }), status === 'review' ? /漂移核对.*待验收/ : /锚定.*进行中/);
+    assert.deepEqual(await turn(), {});
+    const brief = message({ output: await invokeHook('SessionStart', base(status), opts) });
+    assert.match(brief, /另有 1 项同会话未完成任务/);
+    assert.ok(brief.length <= 600);
+  }
+});
+
 test('PreInvocation nudges unbound multi-turn project sessions once on turn 3 without touching bindings', async t => {
   const dataDir = tmp(t);
   const legacy = path.join(dataDir, 'store.json');
@@ -200,6 +274,7 @@ test('Stop logs activity and touches only its bound session without continuing',
   assert.deepEqual(result.output, {});
   const after = readBindings({ dataDir }).sessions;
   assert.ok(after.one.lastActiveAt > before.one.lastActiveAt);
+  assert.equal(after.one.lastActiveAt, after.one.tasks[0].lastActiveAt);
   assert.deepEqual(after.other, before.other);
   assert.equal((await readRecentActivity({}, { dataDir }))[0].lastEvent, 'Stop');
   assert.ok(result.ms < 1500);

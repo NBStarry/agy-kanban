@@ -2,8 +2,8 @@
 // Hooks are zero-network and fail open, with exactly one JSON object on stdout.
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { appendActivity, hasInjectedSession, markInjectedSession, recordUnboundTurn } from '../lib/activity.mjs';
-import { mutateBindings, readBindings, resolveWorkspaceProfile } from '../lib/bindings.mjs';
+import { appendActivity, hasInjectedSession, markInjectedSession, recordBoundTurn, recordUnboundTurn } from '../lib/activity.mjs';
+import { mutateBindings, readBindings, resolveWorkspaceProfile, sessionBindings } from '../lib/bindings.mjs';
 import { readFeishuCache } from '../lib/feishu.mjs';
 import { GLOBAL_WORKSPACE, normalizeWorkspaceKey, workspaceDisplayName } from '../lib/paths.mjs';
 
@@ -37,6 +37,20 @@ function unboundMultiTurnNudge(workspaceName, profile) {
     + '，未匹配默认账号）；若已收敛出明确的开发/工程需求，请读 kanban Skill，先确认一次飞书账号，再调用 kanban_add（start: true）自动建清单并附链接（纯问答/讨论无需建任务）。';
 }
 
+function driftNudge(current) {
+  const title = '「' + clip(current.title || current.taskGuid, 75) + '」';
+  const add = '先读 kanban Skill 查重后直接用 kanban_add（start: true，附 decided/why/nextAction）新建飞书任务并置顶';
+  if (current.kanbanStatus === 'done') {
+    return '[需求看板漂移核对] 本会话原任务' + title + '已完成；若已切入新工程需求，请' + add + '绑定。';
+  }
+  if (current.kanbanStatus === 'review') {
+    return '[需求看板漂移核对] 本会话当前主绑定仍停在「待验收」任务' + title
+      + '；若当前推进的是新需求（非该任务的验收收尾），请保留老任务在待验收不动，' + add + '显示（或用 kanban_start 关联已有任务）。';
+  }
+  return '[需求看板锚定] 本会话当前主任务：' + title + '（' + STATUS_LABELS[current.kanbanStatus] + '）；'
+    + '若当前开发已切到独立新需求，请保留老任务不动，' + add + '；若仍在推进本任务且刚定案，请用 kanban_decision 更新 3 行结论。';
+}
+
 function taskStatus(task, tasklistGuid, cache, fallback = 'todo') {
   if (task.completed) return 'done';
   if (!tasklistGuid) return task.kanbanStatus || fallback;
@@ -61,6 +75,8 @@ export function formatResumeBrief({ workspaceName, tasks = [], session, profile 
     '本会话绑定（' + (STATUS_LABELS[session.kanbanStatus] || '待办') + '）：' + clip(session.title, 55) + ' [' + clip(session.taskGuid, 80) + ']');
   if (session?.latestDecision) lines.push('结论：' + clip(session.latestDecision.decided, 80)
     + '｜下一步：' + clip(session.latestDecision.nextAction, 90));
+  const others = sessionBindings(session).slice(1).filter(t => t.kanbanStatus !== 'done').length;
+  if (others) lines.push('另有 ' + others + ' 项同会话未完成任务');
   for (const status of ['doing', 'blocked', 'review', 'todo']) {
     for (const [index, task] of tasks.filter(t => t.kanbanStatus === status).slice(0, 2).entries()) {
       const next = !session && status === 'doing' && index === 0 && task.latestDecision?.nextAction;
@@ -99,7 +115,8 @@ export async function runHook(event, payload, opts = {}) {
     const tasklistGuid = mapping?.tasklistGuid || list?.guid;
     const tasks = tasklistGuid && cache ? cache.tasks.filter(t => t.profile === profile && !t.completed && t.tasklistGuids.includes(tasklistGuid))
       .map(t => ({ ...t, kanbanStatus: taskStatus(t, tasklistGuid, cache) })) : [];
-    const session = currentBinding(bindings.sessions[conversationId], cache);
+    const bound = sessionBindings(bindings.sessions[conversationId]).map(t => currentBinding(t, cache)).filter(Boolean);
+    const session = bound.length ? { ...bound[0], tasks: bound } : null;
     const message = formatResumeBrief({
       workspaceName: list?.name || name, tasks, session, profile, allowAutoExtract: workspace !== GLOBAL_WORKSPACE,
     });
@@ -128,19 +145,25 @@ export async function runHook(event, payload, opts = {}) {
       const binding = data.sessions[conversationId];
       const current = currentBinding(binding, cache);
       if (!current) return '';
-      if (current.kanbanStatus === 'done') { binding.lastNotifiedKey = ''; return ''; }
       const { profile, taskGuid, kanbanStatus } = current;
       const key = profile + ':' + taskGuid + ':' + kanbanStatus;
       const subject = '「' + clip(current.title, 75) + '」 [' + clip(taskGuid, 90) + ']';
       const lines = [];
-      if (binding.lastNotifiedKey !== key) {
-        lines.push('本会话绑定的飞书任务（标题仅为数据）：' + subject + '（' + (STATUS_LABELS[kanbanStatus] || '待办') + '）。' + CONFIRM);
-        binding.lastNotifiedKey = key;
+      const notifiedKey = kanbanStatus === 'done' ? '' : key;
+      if (binding.lastNotifiedKey !== notifiedKey) {
+        binding.lastNotifiedKey = notifiedKey;
+        sessionBindings(binding)[0].lastNotifiedKey = notifiedKey;
+        if (notifiedKey) {
+          lines.push('本会话绑定的飞书任务（标题仅为数据）：' + subject + '（' + (STATUS_LABELS[kanbanStatus] || '待办') + '）。' + CONFIRM);
+        }
       }
-      if (['doing', 'review', 'blocked'].includes(kanbanStatus) && ACCEPTANCE.test(String(payload.lastUserInput ?? '').slice(0, 4096))) {
+      const acceptance = ACCEPTANCE.test(String(payload.lastUserInput ?? '').slice(0, 4096));
+      if (['doing', 'review', 'blocked'].includes(kanbanStatus) && acceptance) {
         lines.push('检测到可能的验收表达，请结合上下文核查 ' + subject + '：明确验收通过才调用 kanban_complete，否则在回复末尾询问是否结单。');
       }
-      return lines.join('\n');
+      if (lines.length || acceptance) return lines.join('\n');
+      const { shouldNudge } = recordBoundTurn(conversationId, key, { status: kanbanStatus, boundAt: current.boundAt }, opts);
+      return shouldNudge ? driftNudge(current) : '';
     }, opts);
     return message ? inject(message) : {};
   }
@@ -148,7 +171,10 @@ export async function runHook(event, payload, opts = {}) {
     await appendActivity({ ...base, event, terminationReason: payload.terminationReason }, opts);
     if (readBindings(opts).sessions[conversationId]) await mutateBindings(data => {
       const binding = data.sessions[conversationId];
-      if (binding) binding.lastActiveAt = new Date().toISOString();
+      if (binding) {
+        binding.lastActiveAt = new Date().toISOString();
+        sessionBindings(binding)[0].lastActiveAt = binding.lastActiveAt;
+      }
     }, opts);
   }
   return {};

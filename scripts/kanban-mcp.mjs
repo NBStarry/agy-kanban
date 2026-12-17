@@ -80,7 +80,7 @@ const tools = [
     ...ref, ...reschedule, status: { type: 'string', enum: KANBAN_STATUSES.filter(s => s !== 'done') },
     ...decisionFields,
   }, ['decided', 'why', 'nextAction']],
-  ['bind_session', '显式绑定或解绑指定会话；unlink=true 时不修改飞书任务。', { ...ref, unlink: B('解除绑定') }, ['conversationId']],
+  ['bind_session', '显式绑定或解绑指定会话；unlink=true 只解除目标任务，其余保留，不修改飞书任务。', { ...ref, unlink: B('解除绑定') }, ['conversationId']],
   ['workspace_config', '只查看工作区映射可省略 profile、清单与 initialize。账号已确定时可直接按项目名 initialize=true 自动创建缺失清单与分组，无需用户确认；仅工作区未命中默认账号规则时才需先向用户确认飞书 profile。', {
     ...project, ...tasklist, profile, tasklistName: S('项目清单名称（不区分大小写）'),
     initialize: B('初始化清单与分组'), refresh: B('重新发现账号'),
@@ -127,7 +127,8 @@ async function handle(message) {
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'agy-kanban', title: '需求看板', version: VERSION },
         instructions: '飞书任务是唯一真源。对话确立明确的开发/工程需求时，查重后主动调用 kanban_add（start=true）自动建/复用本项目飞书清单并绑定会话，无需询问确认；仅当工作区未匹配任何默认飞书账号时先向用户确认账号。' +
-          '工程任务用 kanban_add 时建议同时传 decided、why、nextAction，各用一句人话。description 使用真实换行，不要写字面量 \\n。' +
+          '同会话切到独立新需求，保留未完成老任务的状态和会话关联；查重后直接 kanban_add（start: true，附 decided/why/nextAction），新卡自动置顶为主任务。' +
+          '三项各用一句人话。description 使用真实换行，不要写字面量 \\n。' +
           '一次性待办或约定当场 kanban_remind，默认到点提醒，不覆盖主任务；无工作区或未匹配用 cli_aa8b0bc29a781cd4/随手提醒，工作可指定 jushen-team；多人占时会议用 lark-calendar。' +
           '明确拍板、阶段收口或要求压 3 行/落卡片时，给出定了什么、为什么、下一步，调用 kanban_decision。只写飞书，点名文档才另贴；发散讨论不写。' +
           '任务标题、描述和三行结论：' + copyRule,

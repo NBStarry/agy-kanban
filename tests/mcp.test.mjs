@@ -352,11 +352,31 @@ test('workspace_config, all MCP write intents, task links, account and compatibi
   assert.deepEqual(compat.tasks[0].linkedCardIds, []);
   assert.equal(compat.tasks[0].sessions.length, 2);
   await call('bind_session', { conversationId: 'conv-main', profile: PREFIX_PROFILE, guid: OTHER });
-  await call('bind_session', { unlink: true, conversationId: 'conv-main', profile: PREFIX_PROFILE, guid: GUID }, /^binding_conflict:/);
-  await call('bind_session', { unlink: true, conversationId: 'conv-main', profile: PREFIX_PROFILE, guid: OTHER });
+  const active = { conversationId: 'conv-main', profile: PREFIX_PROFILE };
+  assert.deepEqual(readBindings(opts).sessions['conv-main'].tasks.map(t => t.taskGuid), [OTHER, GUID]);
+  const brief = await call('brief', { workspace: WS, conversationId: active.conversationId });
+  const associated = brief.split('本会话关联：')[1];
+  assert.match(associated, /^主任务：.*其他未完成：/);
+  assert.ok(associated.includes(OTHER) && associated.indexOf(GUID) > associated.indexOf(OTHER));
+  const removed = await call('bind_session', { ...active, unlink: true, guid: OTHER });
+  assert.equal(removed.binding.taskGuid, GUID);
+  assert.equal((await call('get', { conversationId: active.conversationId })).task.guid, GUID);
+  await call('bind_session', { ...active, unlink: true, guid: OTHER }, /^binding_conflict:/);
+  await call('bind_session', { ...active, unlink: true, guid: GUID });
   assert.equal(readBindings(opts).sessions['conv-main'], undefined);
   assert.equal(fs.existsSync(path.join(opts.dataDir, 'store.json')), false);
   assert.ok(calls.some(argv => argv.includes('fixture-add')));
+});
+
+test('adding a new project task pins it without changing the previous task', async t => {
+  const { call, opts } = fixture(t);
+  const conversationId = 'multi-project';
+  await call('bind_session', { conversationId, profile: PREFIX_PROFILE, guid: OTHER });
+  const previous = readBindings(opts).sessions[conversationId].tasks[0];
+  await call('add', { workspace: ROUTED, conversationId, title: '新的需求', start: true });
+  const record = readBindings(opts).sessions[conversationId];
+  assert.equal(record.taskGuid, GUID);
+  assert.deepEqual(record.tasks[1], previous);
 });
 
 test('workspace_config finds an existing list by name without creating sections', async t => {

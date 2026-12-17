@@ -7,7 +7,7 @@ import { dirname, join, basename, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { GLOBAL_WORKSPACE, normalizeWorkspaceKey, resolveDataDir, workspaceDisplayName, PLUGIN_NAME } from '../../lib/paths.mjs';
-import { findTaskSessions, readBindings } from '../../lib/bindings.mjs';
+import { findTaskSessions, readBindings, sessionBindings } from '../../lib/bindings.mjs';
 import { readRecentActivity } from '../../lib/activity.mjs';
 import { runKanban, KANBAN_STATUS_LABELS } from '../../lib/kanban.mjs';
 import { formatDecisionBlock, readFeishuCache, safeFeishuErrorCode, safeFeishuUrl, taskForTasklist } from '../../lib/feishu.mjs';
@@ -163,14 +163,20 @@ export function createKanbanServer({
     const metadata = await kanban('workspace_config', { workspace: workspaceKey, refresh });
     const cache = readFeishuCache(opts);
     const tasklists = cache?.tasklists || [];
-    if (!sessionBinding) return { ...metadata, tasklists, tasks: [], total: 0, fetchedAt: cache?.fetchedAt ?? null };
+    const bound = sessionBindings(sessionBinding);
+    if (!bound.length) return { ...metadata, tasklists, tasks: [], total: 0, fetchedAt: cache?.fetchedAt ?? null };
 
-    const { profile, taskGuid, tasklistGuid } = sessionBinding;
-    const cached = !refresh && cache?.tasks.find((t) => t.profile === profile && t.guid === taskGuid
-      && (!tasklistGuid || t.tasklistGuids.includes(tasklistGuid)));
-    let task;
-    if (cached) {
-      const mapping = bindings.workspaces[sessionBinding.workspaceKey];
+    let fromCache = true;
+    const results = await Promise.allSettled(bound.map(async binding => {
+      const { profile, taskGuid, tasklistGuid } = binding;
+      const cached = !refresh && cache?.tasks.find((t) => t.profile === profile && t.guid === taskGuid
+        && (!tasklistGuid || t.tasklistGuids.includes(tasklistGuid)));
+      if (!cached) {
+        fromCache = false;
+        const { task } = await kanban('get', { profile, guid: taskGuid, tasklistGuid: tasklistGuid || undefined, workspace: workspaceKey });
+        return task;
+      }
+      const mapping = bindings.workspaces[binding.workspaceKey];
       const list = tasklists.find((row) => row.profile === profile && row.guid === tasklistGuid)
         || (tasklistGuid && {
           guid: tasklistGuid,
@@ -179,13 +185,14 @@ export function createKanbanServer({
             sections: Object.entries(mapping.sections || {}).map(([role, guid]) => ({ role, guid })),
           }),
         });
-      task = { ...taskForTasklist(cached, list), sessions: findTaskSessions(profile, taskGuid, bindings) };
-    } else {
-      ({ task } = await kanban('get', { profile, guid: taskGuid, tasklistGuid: tasklistGuid || undefined,
-        workspace: workspaceKey }));
-    }
-    return { ...metadata, tasklists, tasks: [task], total: 1, fromCache: Boolean(cached),
-      fetchedAt: cached ? cache.fetchedAt : Date.now() };
+      return { ...taskForTasklist(cached, list), sessions: findTaskSessions(profile, taskGuid, bindings) };
+    }));
+    const tasks = results.flatMap(r => r.status === 'fulfilled' ? [r.value] : []);
+    if (!tasks.length) throw results[0].reason;
+    // Stable sort preserves newest-first binding order within each group.
+    tasks.sort((a, b) => Number(a.kanbanStatus === 'done') - Number(b.kanbanStatus === 'done'));
+    return { ...metadata, tasklists, tasks, total: tasks.length, fromCache,
+      fetchedAt: fromCache ? cache.fetchedAt : Date.now() };
   }
 
   async function buildState(q = {}) {

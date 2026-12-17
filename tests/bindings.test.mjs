@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
-import { bindSession, findTaskSessions, mutateBindings, readBindings, resolveWorkspaceProfile, saveWorkspaceBinding, updateTaskSessions } from '../lib/bindings.mjs';
+import { bindSession, findTaskSessions, mutateBindings, readBindings, resolveWorkspaceProfile, saveWorkspaceBinding, sessionBindings, unbindSessionTask, updateTaskSessions } from '../lib/bindings.mjs';
 import { getBindingsFilePath, getLockFilePath } from '../lib/paths.mjs';
 
 function options(t) {
@@ -46,6 +46,42 @@ test('bindings are tenant-scoped; explicit unbind does not affect other associat
   assert.equal(readBindings(opts).sessions.c.kanbanStatus, 'review');
   assert.equal(Object.getPrototypeOf(readBindings(opts).sessions), null);
   assert.equal(fs.existsSync(path.join(opts.dataDir, 'store.json')), false);
+});
+
+test('v1 session retains unfinished tasks across tenants, promotes and updates only the matching task', async t => {
+  const opts = options(t);
+  const legacy = { profile: 'a', taskGuid: 'same', kanbanStatus: 'review', boundAt: '2025-01-01T00:00:00.000Z', lastNotifiedKey: 'a:same:review' };
+  await mutateBindings(data => { data.sessions.c = legacy; }, opts);
+  const current = () => readBindings(opts).sessions.c;
+  assert.deepEqual(sessionBindings(current()), [legacy]);
+  const other = { profile: 'b', taskGuid: 'same', kanbanStatus: 'doing' };
+  await bindSession('c', other, opts);
+  assert.equal(readBindings(opts).version, 1);
+  assert.deepEqual(current().tasks[1], legacy);
+  assert.deepEqual(findTaskSessions('a', 'same', readBindings(opts)), [{ ...legacy, conversationId: 'c' }]);
+  await bindSession('c', legacy, opts);
+  assert.equal(current().boundAt, legacy.boundAt);
+  assert.equal(current().lastNotifiedKey, legacy.lastNotifiedKey);
+  assert.equal(current().tasks.length, 2);
+  await bindSession('c', other, opts);
+  await updateTaskSessions('a', 'same', old => ({ title: old.profile, kanbanStatus: 'done' }), opts);
+  assert.equal(current().tasks[1].lastNotifiedKey, '');
+  assert.equal(current().tasks[1].title, 'a');
+  assert.equal(current().kanbanStatus, 'doing');
+  await unbindSessionTask('c', other, opts);
+  const { tasks, ...mirror } = current();
+  assert.deepEqual(mirror, tasks[0]);
+  assert.equal(mirror.kanbanStatus, 'done');
+  await bindSession('c', other, opts);
+  assert.equal(current().tasks.length, 1);
+  await assert.rejects(unbindSessionTask('c', legacy, opts), { code: 'binding_conflict' });
+  for (let i = 0; i < 21; i++) await bindSession('c', { ...other, taskGuid: String(i) }, opts);
+  assert.deepEqual(current().tasks.map(t => t.taskGuid), Array.from({ length: 20 }, (_, i) => String(20 - i)));
+  await unbindSessionTask('c', { ...other, taskGuid: '12' }, opts);
+  assert.equal(current().taskGuid, '20');
+  assert.ok(!current().tasks.some(t => t.taskGuid === '12'));
+  await bindSession('c', null, opts);
+  assert.equal(current(), undefined);
 });
 
 test('concurrent process writers merge under store.lock and do not overwrite legacy store', async t => {

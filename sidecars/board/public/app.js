@@ -147,7 +147,7 @@
     });
     const sessionTitle = data.currentConversation?.displayTitle || data.currentConversation?.title || '当前会话';
     const sessionSub = data.sessionBinding
-      ? [accountName(data.sessionBinding.profile), data.tasks?.[0]?.tasklistName || mapping?.tasklistName || workspaceName].filter(Boolean).join(' / ')
+      ? [accountName(data.tasks?.[0]?.profile || data.sessionBinding.profile), data.tasks?.[0]?.tasklistName || mapping?.tasklistName || workspaceName].filter(Boolean).join(' / ')
       : [workspaceName ? '项目 · ' + workspaceName : '未识别工作区', '尚未绑定飞书任务'].join(' · ');
     scopeFields.replaceChildren(field('范围', scopeControl), scope === 'workspace' ? field('工作区', select([
       option('', '当前工作区'), ...[...projects].map(([key, name]) => option(key, name)),
@@ -183,6 +183,9 @@
       .some((value) => (value || '').toLowerCase().includes(query))) : tasks;
     const groups = Object.fromEntries(Object.keys(LABELS).map((status) => [status, []]));
     for (const task of matched) groups[statusOf(task)].push(task);
+    if (scope !== 'session') {
+      for (const items of Object.values(groups)) items.sort(byNewestCreated);
+    }
     const failed = (data.accounts || []).filter((account) => account.ok === false &&
       (scope === 'all' || accountId(account) === (data.sessionBinding?.profile || mapping?.profile || data.profile || selectedProfile)));
     const banners = [
@@ -202,7 +205,7 @@
       const sessionContent = matched.length > 0
         ? h('section', { class: 'session-view' },
           h('div', { class: 'session-view-head' },
-            h('span', { class: 'session-view-title' }, '当前会话绑定任务'),
+            h('span', { class: 'session-view-title' }, matched.length > 1 ? '当前会话绑定任务（' + matched.length + '）' : '当前会话绑定任务'),
             button('查看「' + wsLabel + '」全部任务 →', switchToWorkspace, { class: 'text-button session-switch' }),
           ),
           h('div', { class: 'stack session-stack' }, matched.map((item) => card(item, true))))
@@ -217,10 +220,11 @@
       main.replaceChildren(...banners.filter(Boolean), ...(sessionContent ? [sessionContent] : []));
       return;
     }
+    const activeItems = [...groups.doing, ...groups.blocked, ...groups.review].sort(byNewestCreated);
     main.replaceChildren(...banners.filter(Boolean), mode === 'board'
       ? h('div', { class: 'board' }, Object.entries(groups).map(([status, items]) => column(status, items)))
       : h('div', { class: 'aux' }, [
-        ['doing', '进行中', [...groups.doing, ...groups.blocked, ...groups.review]],
+        ['doing', '进行中', activeItems],
         ['todo', LABELS.todo, groups.todo], ['done', LABELS.done, groups.done],
       ].map(([key, label, items]) => h('details', { class: 'aux-group', open: query ? items.length > 0 : !collapsed.has(key), ontoggle: (event) => {
         if (query || !event.target.isConnected) return;
@@ -231,6 +235,14 @@
   }
 
   const statusOf = (task) => task.completed ? 'done' : Object.hasOwn(LABELS, task.kanbanStatus) ? task.kanbanStatus : 'todo';
+  function taskCreatedMs(task) {
+    const created = Date.parse(task?.createdAt || '');
+    if (Number.isFinite(created) && created > 0) return created;
+    if (Number.isFinite(task?.localMutationAt) && task.localMutationAt > 0) return task.localMutationAt;
+    const updated = Date.parse(task?.updatedAt || '');
+    return Number.isFinite(updated) && updated > 0 ? updated : 0;
+  }
+  const byNewestCreated = (a, b) => taskCreatedMs(b) - taskCreatedMs(a);
   const empty = () => h('p', { class: 'empty' }, '暂无任务');
 
   function column(status, items) {
