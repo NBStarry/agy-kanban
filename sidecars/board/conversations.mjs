@@ -141,6 +141,7 @@ function normalizeConversation(c) {
  * @param {Function} [o.normalizeWorkspaceKey]
  * @param {Function} [o.readActivity] async () => activity[]
  * @param {Function} [o.onChange] (reason) => void
+ * @param {number} [o.idleMs] Time since the last touch before pausing scheduled polls.
  */
 export function createConversationTracker({
   lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS,
@@ -152,6 +153,7 @@ export function createConversationTracker({
   onChange = () => {},
   pollMs = 4000,
   maxPollMs = 60000,
+  idleMs = 60000,
   pageSize = 60,
   cacheSize = 500,
   concurrency = 2,
@@ -171,6 +173,8 @@ export function createConversationTracker({
   let timer = null;
   let currentDelay = pollMs;
   let stopped = true;
+  let idleAt = 0;
+  let polling = null;
 
   const bump = (reason) => {
     revision += 1;
@@ -237,7 +241,7 @@ export function createConversationTracker({
     return changed;
   }
 
-  async function poll() {
+  async function pollOnce() {
     let changed = false;
     if (baseUrl && csrfToken) {
       try {
@@ -271,11 +275,21 @@ export function createConversationTracker({
     return changed;
   }
 
+  function poll() {
+    if (!polling) {
+      polling = pollOnce().finally(() => {
+        polling = null;
+        if (!stopped && !timer && now() < idleAt) schedule();
+      });
+    }
+    return polling;
+  }
+
   function schedule() {
-    if (stopped) return;
-    timer = setTimeout(async () => {
-      try { await poll(); } finally { schedule(); }
-    }, currentDelay);
+    timer = setTimeout(() => {
+      timer = null;
+      if (!stopped && now() < idleAt) poll();
+    }, Math.min(currentDelay, idleAt - now()));
     timer.unref?.();
   }
 
@@ -361,12 +375,21 @@ export function createConversationTracker({
 
   return {
     start() {
-      if (!stopped) return;
       stopped = false;
-      poll().finally(schedule);
+    },
+    touch() {
+      if (stopped) return;
+      const time = now();
+      if (timer && time >= idleAt) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      idleAt = idleMs > 0 ? time + idleMs : Infinity;
+      if (!timer) poll();
     },
     stop() {
       stopped = true;
+      idleAt = 0;
       if (timer) clearTimeout(timer);
       timer = null;
     },

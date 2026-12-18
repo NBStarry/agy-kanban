@@ -9,9 +9,7 @@ description: 用于一次性待办与定时提醒、技术拍板和阶段收口�
 
 ## 先确定工作区和任务
 
-- 工作区显式映射优先；否则匹配最长目录前缀：
-  - `/Users/hanzebei/Documents/4Paradigm/具身智能团队` → `jushen-team`
-  - `/Users/hanzebei/Documents/AI_Projects` → `cli_aa8b0bc29a781cd4`
+- 工作区显式映射优先；否则按 `bindings.json` 的 `profileRules` 匹配最长目录前缀。默认没有预设账号。
 - 飞书账号已确定时，**项目飞书清单由 Agent 按工作区名称自动复用或创建（含分组初始化），无需向用户确认**。
 - 工程需求仅当工作区未命中任何默认账号规则且无显式映射时，列出可选账号向用户确认一次归属账号，再用 `kanban_workspace_config` 保存。绝不猜测或跨租户回退；授权失败只提示检查当前账号，不尝试其他账号。
 - 用户问「我们在做什么」或需要跨会话衔接时，用 `kanban_brief` 看当前项目与本会话任务，并附 [需求看板](sidecar://agy-kanban/board/)。用 `kanban_list` 按项目、账号、清单、状态或关键词筛选；用 `kanban_get` 看详情及关联会话。
@@ -33,7 +31,8 @@ description: 用于一次性待办与定时提醒、技术拍板和阶段收口�
 
 ## 随手提醒与方案收口
 
-- 一次性待办、约定或“帮我记个明天几点提醒”：明确时刻后当场调用 `kanban_remind`，传 `title` 和带时区的 `due`。默认到点响，`reminderMinutes` 为提前分钟数，`null`/`false` 关闭。默认不绑定、不覆盖主任务。沿用项目账号和清单；无工作区或未匹配时用个人号 `cli_aa8b0bc29a781cd4` /「随手提醒」，工作事项可指定 `jushen-team`，不跨租户回退。多人占时段的会议或日程用 `lark-calendar`。
+- 一次性待办、约定或“帮我记个明天几点提醒”：明确时刻后当场调用 `kanban_remind`，传 `title` 和带时区的 `due`。默认到点响，`reminderMinutes` 为提前分钟数，`null`/`false` 关闭。默认不绑定、不覆盖主任务。多人占时段的会议或日程用 `lark-calendar`。
+- 提醒账号依次选择：显式 `profile`、工作区账号、环境变量 `AGY_KANBAN_REMINDER_PROFILE`、`bindings.json` 的 `defaultReminderProfile`、CLI 生效账号（`effective` 优先于 `active`）或唯一登录账号。无法唯一确定时请用户指定账号；授权失败不切换租户。默认沿用匹配的项目清单，无匹配项目时使用「随手提醒」。
 - 项目或技术讨论明确拍板、阶段收口，或用户说“收口 / 压 3 行 / 落卡片”时，按下列三行回复，并调用 `kanban_decision` 更新飞书任务描述、追加评论。默认只写飞书，只有用户点名文档时才另贴。发散讨论未定论不写。
 
   - 定了什么：`decided`

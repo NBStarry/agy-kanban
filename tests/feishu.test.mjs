@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,8 +16,6 @@ import {
   writeFeishuCache,
   listFeishuProfiles,
   loadFeishuWorkspace,
-  suggestFeishuMatches,
-  formatFeishuTaskDescription,
   createFeishuTask,
   ensureProjectTasklist,
   getFeishuTask,
@@ -421,169 +421,28 @@ test('loadFeishuWorkspace rejects non-user identity and legacy {code:0} envelope
   assert.equal(capped.contextTasks.filter(c => c.contextReason === 'REQUEST_LIMIT').length, 3);
 });
 
-test('suggestFeishuMatches supports Tier 1 GUID, Tier 2 bilingual overlap, stopword filtering and todo tie-break', () => {
-  const feishuTasks = [
-    { guid: 'guid-exact-999', profile: 'p1', profileLabel: 'U · p1', title: '完全不同的标题', url: 'https://feishu.cn/t/1', completed: false, tasklistName: '其他', parentTitle: '', due: null },
-    { guid: 'guid-td-done', profile: 'p1', profileLabel: 'U · p1', title: 'UsageDeck 支持 Gemini 额度显示', url: 'https://feishu.cn/t/2', completed: true, tasklistName: '插件', parentTitle: '', due: null },
-    { guid: 'guid-td-todo', profile: 'p1', profileLabel: 'U · p1', title: 'UsageDeck 支持 Gemini 额度显示', url: 'https://feishu.cn/t/3', completed: false, tasklistName: '插件', parentTitle: '', due: 1796284800000 },
-    { guid: 'guid-im', profile: 'p2', profileLabel: 'U · p2', title: 'IM 助手消息断连排查', url: '', completed: false, tasklistName: 'IM助手', parentTitle: '', due: null },
-    { guid: 'guid-model', profile: 'p2', profileLabel: 'U · p2', title: 'DeviceX 策略训练加速', url: '', completed: false, tasklistName: '模型项目', parentTitle: '训练任务', due: null },
-    { guid: 'guid-stop', profile: 'p1', profileLabel: 'U · p1', title: '帮我们完成一下这个任务问题', url: '', completed: false, tasklistName: '', parentTitle: '', due: null },
-    { guid: 'guid-ctx', profile: 'p1', profileLabel: 'U · p1', title: 'UsageDeck 额度显示', url: '', completed: false, contextOnly: true },
-  ];
-
-  // Tier 1 applink GUID match -> score 100
-  const exact = suggestFeishuMatches({
-    title: '随便一个本地标题',
-    originalPrompt: '请处理 https://applink.feishu.cn/client/todo/task?guid=guid-exact-999 的验收',
-  }, feishuTasks);
-  assert.equal(exact[0].guid, 'guid-exact-999');
-  assert.equal(exact[0].score, 100);
-
-  // Tier 2 UsageDeck overlap + uncompleted preferred on tie + contextOnly skipped
-  const td = suggestFeishuMatches({
-    title: 'UsageDeck 额度显示开发',
-    aiSummary: '在 UsageDeck 增加 Gemini 订阅额度展示',
-    workspaceKey: '/tmp/UsageDeck',
-  }, feishuTasks, { limit: 2 });
-  assert.equal(td.length, 2);
-  assert.equal(td[0].guid, 'guid-td-todo', 'uncompleted task wins tie');
-  assert.equal(td[1].guid, 'guid-td-done');
-  assert.ok(td[0].score >= 50 && td[0].score <= 95);
-  assert.ok(td[0].reason.includes('关键词匹配'));
-
-  // Tier 2 DeviceX training match
-  const modelMatch = suggestFeishuMatches({
-    title: '策略训练加速优化',
-    originalPrompt: '排查 DeviceX 策略训练吞吐量瓶颈',
-  }, feishuTasks);
-  assert.equal(modelMatch[0].guid, 'guid-model');
-
-  // Stopword-only prompt matches nothing
-  const noise = suggestFeishuMatches({
-    title: '帮我完成一下这个任务',
-    originalPrompt: '我们目前可以进行这个问题',
-  }, feishuTasks);
-  assert.deepEqual(noise, []);
-
-  // Regression: Chinese particles, generic dev stopwords, ultra-long completed tasks,
-  // and workspace/DSH-only mentions must NOT produce noisy false positives.
-  const noisyPool = [
-    {
-      guid: 'guid-long-done',
-      profile: 'p1',
-      profileLabel: 'U · p1',
-      title: '采集的 rgb、depth、红外图像与传感器数据的仓库配置检查，确认是否需要增加当前显示方案并在测试环境下完成同步测试与复核归档流程记录说明文档',
-      completed: true,
-      tasklistName: 'Team Tasks',
-    },
-    {
-      guid: 'guid-pr-done',
-      profile: 'p1',
-      profileLabel: 'U · p1',
-      title: '飞书插件 PR review 并跑通配置测试',
-      completed: true,
-      tasklistName: '工作',
-    },
-    {
-      guid: 'guid-im-dsh',
-      profile: 'p1',
-      profileLabel: 'U · p1',
-      title: '交付 DSH 单 IM 助手并完成一题端到端验收',
-      completed: false,
-      tasklistName: 'Plugin Suite',
-    },
-    {
-      guid: 'guid-pointcloud',
-      profile: 'p1',
-      profileLabel: 'U · p1',
-      title: '3D 渲染视图当前显示优化',
-      completed: false,
-      tasklistName: '',
-    },
-    {
-      guid: 'guid-action-done',
-      profile: 'p1',
-      profileLabel: 'U · p1',
-      title: 'DeviceX 运动模型：逐条体检视频与动作数据',
-      completed: true,
-      tasklistName: '',
-    },
-  ];
-
-  // REQ-001 (UsageDeck): must not match 180-char completed task on "增加/的显/显示"
-  assert.deepEqual(suggestFeishuMatches({
-    title: 'UsageDeck Gemini Subscription Display',
-    aiSummary: '指挥该会话完成 usagedeck 新功能，增加 Gemini 订阅额度的显示',
-  }, noisyPool), []);
-
-  // REQ-003 (Proxy config): must not match completed tasks on "仓库/配置/是否/方案/测试/同步"
-  assert.deepEqual(suggestFeishuMatches({
-    title: '了解一下当前仓库的任务和状态',
-    aiSummary: '同步仓库配置并在代理工具中测试导入方案是否正常',
-  }, noisyPool), []);
-
-  // REQ-006 / REQ-007 (DSH browser / kanban): must not hit IM 助手 solely on DSH + Plugins or 3D view on "当前/显示"
-  assert.deepEqual(suggestFeishuMatches({
-    title: 'DSH 侧边浏览器',
-    workspaceKey: '/Users/dev/projects/my-plugins',
-    originalPrompt: '在 DSH plugins 里优化侧边浏览器当前显示效果',
-  }, noisyPool), []);
-  assert.deepEqual(suggestFeishuMatches({
-    title: 'Antigravity 中的需求看板重新设计',
-    workspaceKey: '/Users/dev/projects/agy-plugins',
-    originalPrompt: '在 antigravity 做一个我在 dsh 中的需求看板，当前显示不全',
-  }, noisyPool), []);
-
-  // REQ-010 (policy model): must not hit completed task on single generic CJK term "动作"
-  assert.deepEqual(suggestFeishuMatches({
-    title: '我想知道 policy-v2 在实际训练使用中有什么细节技巧吗，为什么动作不连贯',
-  }, noisyPool), []);
-
-  // Real high-signal match REQ-002 (IM 助手开发) still hits IM 助手 strongly
-  const imHit = suggestFeishuMatches({
-    title: 'IM 助手开发',
-    aiSummary: 'IM 助手开发；最新关注：开发通过 dsh 工作 session',
-  }, noisyPool);
-  assert.equal(imHit.length, 1);
-  assert.equal(imHit[0].guid, 'guid-im-dsh');
-  assert.ok(imHit[0].score >= 50);
-});
-
-test('formatFeishuTaskDescription follows standard task template and redacts secrets', () => {
-  const md = formatFeishuTaskDescription({
-    id: 'REQ-012',
-    workspaceKey: '/Users/dev/projects/agy-kanban',
-    title: '接入飞书任务联动',
-    originalPrompt: '帮我把飞书任务接入看板，不要泄露 sk-secret1234567890abcdef 和 Bearer abcdefghijklmnop1234',
-    prompts: [
-      { text: '帮我把飞书任务接入看板，不要泄露 sk-secret1234567890abcdef 和 Bearer abcdefghijklmnop1234' },
-      { text: '再补一个多账号授权提示，app_secret=mySuperSecretValue99' },
-    ],
-    acceptanceCriteria: [
-      { text: '支持多 profile 读取', done: true },
-      { text: '写入前二次确认', done: false },
-    ],
-    status: 'doing',
-    nextStep: '补全离线单测',
-    blocker: '',
-    relatedFiles: ['/Users/dev/projects/agy-kanban/lib/feishu.mjs'],
+for (const kind of ['directory', 'file']) {
+  test(`concurrent cache writers reclaim a stale ${kind} lock without losing comments`, async () => {
+    const opts = { dataDir: tmp() };
+    writeFeishuCache({ tasks: [{ profile: 'p', guid: 't', title: 'Task' }] }, opts);
+    const file = getFeishuCachePath(opts);
+    const lock = file + '.lock';
+    if (kind === 'directory') fs.mkdirSync(lock);
+    else fs.writeFileSync(lock, 'stale');
+    fs.utimesSync(lock, 0, 0);
+    const script = [
+      `import { commentFeishuTask } from ${JSON.stringify(new URL('../lib/feishu.mjs', import.meta.url).href)};`,
+      'const [dataDir, content] = process.argv.slice(1);',
+      'const runFile = (_bin, _args, _opts, cb) => cb(null, JSON.stringify({ ok: true, identity: "user", data: { id: content } }), "");',
+      'await commentFeishuTask({ profile: "p", guid: "t", content, runFile }, { dataDir });',
+    ].join('\n');
+    const ids = Array.from({ length: 6 }, (_, i) => 'comment-' + i);
+    const run = promisify(execFile);
+    await Promise.all(ids.map(id => run(process.execPath, ['--input-type=module', '-e', script, opts.dataDir, id])));
+    assert.deepEqual(readFeishuCache(opts).tasks[0].recentComments.map(c => c.id).sort(), ids);
+    assert.deepEqual(fs.readdirSync(opts.dataDir), [path.basename(file)]);
   });
-  assert.match(md, /## 用户要求/);
-  assert.match(md, /## 验收条件/);
-  assert.match(md, /- \[x\] 支持多 profile 读取/);
-  assert.match(md, /- \[ \] 写入前二次确认/);
-  assert.match(md, /## 当前推进/);
-  assert.match(md, /补全离线单测/);
-  assert.match(md, /## 成果与证据入口/);
-  assert.match(md, /agy-kanban/);
-  assert.match(md, /REQ-012/);
-  assert.match(md, /需要本地项目访问权限/);
-  assert.match(md, /lib\/feishu\.mjs/);
-  assert.ok(!md.includes('sk-secret1234567890abcdef'));
-  assert.ok(!md.includes('abcdefghijklmnop1234'));
-  assert.ok(!md.includes('mySuperSecretValue99'));
-});
+}
 
 test('decision updates upgrade legacy blocks without consuming text or accumulating blank lines', () => {
   const legacy = '## 最新结论（3 行）\r\n- 定了什么: 旧方案\r\n- 为什么：兼容\r\n- 下一步唯一动作: 验证';

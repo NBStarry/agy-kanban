@@ -52,20 +52,37 @@ function startServer(dataDir, { env = {}, args = ['--data', dataDir] } = {}) {
   return { child, request, notify, call, close, raw };
 }
 
-const ROUTED = '/Users/hanzebei/Documents/AI_Projects/Project';
-const PREFIX_PROFILE = 'cli_aa8b0bc29a781cd4';
+const ROUTED = '/mock/personal/Project';
+const PREFIX_PROFILE = 'personal-alpha';
+const profileRules = [
+  { prefix: '/mock/team', profile: 'team-alpha' },
+  { prefix: '/mock/personal', profile: PREFIX_PROFILE },
+];
 const GUID = 'b3b69b14-c727-4403-be31-aa5ef14d3b68';
 const OTHER = 'ffd77f6e-59a2-4a15-b5aa-c9f1274dfe09';
 const LINK = 'https://applink.feishu.cn/client/todo/task?guid=' + GUID;
 const LIST = 'list-one';
 const ROLE_NAMES = { todo: '待办', doing: '进行中', blocked: '阻塞', review: '待验收' };
 
-function fixture(t, { existing = true, deny = null, failReminder = false, defaultSectionName = ROLE_NAMES.todo } = {}) {
+test.beforeEach(t => {
+  const previous = process.env.AGY_KANBAN_REMINDER_PROFILE;
+  delete process.env.AGY_KANBAN_REMINDER_PROFILE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGY_KANBAN_REMINDER_PROFILE;
+    else process.env.AGY_KANBAN_REMINDER_PROFILE = previous;
+  });
+});
+
+function fixture(t, { existing = true, deny = null, failReminder = false, defaultSectionName = ROLE_NAMES.todo, defaultReminderProfile,
+  tenantRows = [{ name: PREFIX_PROFILE, user: 'Project User', effective: true }, { name: 'other-tenant', user: 'Other User' },
+    { name: 'team-alpha', user: 'Team User' }] } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-kanban-mcp-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dataDir, 'bindings.json'), JSON.stringify({
+    version: 1, profileRules, defaultReminderProfile, workspaces: {}, sessions: {},
+  }), { mode: 0o600 });
   const calls = [];
   const comments = [];
-  const tenantRows = [{ name: PREFIX_PROFILE, user: 'Project User' }, { name: 'other-tenant', user: 'Other User' }];
   const sections = [{ guid: 'sec-todo', name: defaultSectionName, is_default: true }];
   const tasklist = { guid: LIST, name: 'pRoJeCt' };
   let hasList = existing;
@@ -220,6 +237,41 @@ test('remind follows a project or explicit account without remapping it or falli
   await denied.call('remind', { ...args, profile: 'other-tenant' }, /未授权/);
   assert.ok(denied.calls.every(a => a.includes('other-tenant')));
 });
+test('reminder profile precedence: explicit, workspace, environment, bindings, CLI', async t => {
+  const args = { title: '回电', due };
+  const team = { ...args, workspace: '/mock/team/Project' };
+  const { call, calls } = fixture(t, { defaultReminderProfile: 'other-tenant' });
+  process.env.AGY_KANBAN_REMINDER_PROFILE = PREFIX_PROFILE;
+  assert.equal((await call('remind', { ...team, profile: 'other-tenant' })).task.profile, 'other-tenant');
+  assert.equal((await call('remind', team)).task.profile, 'team-alpha');
+  assert.equal((await call('remind', args)).task.profile, PREFIX_PROFILE);
+  process.env.AGY_KANBAN_REMINDER_PROFILE = 'all';
+  assert.equal((await call('remind', args)).task.profile, 'other-tenant');
+  assert.ok(calls.every(argv => argv[0] !== 'profile'));
+  const fallback = fixture(t, { defaultReminderProfile: '--invalid' });
+  assert.equal((await fallback.call('remind', args)).task.profile, PREFIX_PROFILE);
+  assert.deepEqual(fallback.calls[0], ['profile', 'list']);
+});
+
+test('reminders use the effective, active or single logged-in profile, never the first arbitrary row', async t => {
+  const first = { name: 'first', user: 'First' };
+  const selected = { name: 'selected', user: 'Selected' };
+  const args = { title: '回电', due };
+  for (const tenantRows of [
+    [{ ...first, active: true }, { ...selected, effective: true }],
+    [first, { ...selected, active: true }],
+    [{ name: 'logged-out' }, selected],
+  ]) {
+    const { call } = fixture(t, { tenantRows });
+    assert.equal((await call('remind', args)).task.profile, selected.name);
+  }
+  for (const tenantRows of [[first, selected], [{ ...first, active: true }, { ...selected, active: true }], [{ name: 'logged-out' }], []]) {
+    const { call, calls } = fixture(t, { tenantRows });
+    await call('remind', args, /profile.*AGY_KANBAN_REMINDER_PROFILE/);
+    assert.deepEqual(calls, [['profile', 'list']]);
+  }
+});
+
 
 test('invalid schedules fail before any CLI dispatch', async t => {
   const { call, calls } = fixture(t);

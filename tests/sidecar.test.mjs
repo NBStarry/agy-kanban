@@ -2,6 +2,7 @@
 import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
@@ -134,6 +135,84 @@ test('static app boots without exposing Feishu JSON to unauthenticated requests'
   assert.equal((await req('/api/items/create', { title: 'removed' })).status, 404);
   assert.equal((await req('/api/dsh-preview')).status, 404);
   assert.equal((await req('/api/sync-transcripts', {})).status, 404);
+});
+
+test('only loopback Host values and JSON posts are accepted; generic agent send routes are absent', async () => {
+  // fetch may rewrite Host: send the requested value verbatim to our loopback fixture.
+  const statusFor = (host, path = '/api/health') => new Promise((resolve, reject) => {
+    get(base + path, { headers: { Host: host, 'X-Sidecar-Token': TOKEN } }, res => {
+      res.resume();
+      resolve(res.statusCode);
+    }).on('error', reject);
+  });
+  for (const host of ['localhost', 'LOCALHOST:1', '127.0.0.1:65535', '[::1]:1234']) assert.equal(await statusFor(host), 200, host);
+  for (const host of ['example.invalid', 'localhost.example', '127.0.0.1:0', '[::1]:65536']) assert.equal(await statusFor(host), 403, host);
+  assert.equal(await statusFor('example.invalid', '/'), 403);
+  const post = headers => fetch(base + '/api/feishu/complete', { method: 'POST', headers: { 'X-Sidecar-Token': TOKEN, ...headers } });
+  assert.equal((await post({})).status, 415);
+  assert.equal((await post({ 'Content-Type': 'text/plain' })).status, 415);
+  assert.equal((await post({ 'Content-Type': 'Application/JSON; charset=utf-8' })).status, 400, 'JSON reaches payload validation');
+  for (const path of ['/_sidecar/send-message', '/_sidecar/new-conversation']) {
+    assert.equal((await req(path, { conversationId: CONV_A, message: 'mock' })).status, 404);
+  }
+});
+
+test('standalone sidecar generates a per-server token and wakes the tracker only after API authentication', async t => {
+  let touches = 0;
+  const previous = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+  delete process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+  t.after(() => { if (previous !== undefined) process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN = previous; });
+  const create = () => createKanbanServer({ ...opts, preloadJs, kanbanOptions: { runFile },
+    tracker: { touch() { touches++; } } });
+  const server = create();
+  const { port } = await server.listen();
+  t.after(() => server.close());
+  const url = 'http://127.0.0.1:' + port;
+  assert.match(server.token, /^[0-9a-f]{48}$/);
+  const other = create();
+  t.after(() => other.close());
+  assert.notEqual(server.token, other.token);
+  const denied = await fetch(url + '/api/state');
+  assert.equal(denied.status, 401);
+  assert.equal(denied.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal((await fetch(url + '/api/feishu/tasks?token=' + other.token)).status, 401);
+  assert.equal(touches, 0);
+  const allowed = await fetch(url + '/api/state?scope=session&token=' + server.token);
+  assert.equal(allowed.status, 200);
+  assert.equal(allowed.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(touches, 1);
+  const tasks = await fetch(url + '/api/feishu/tasks?scope=session', { headers: { 'X-Sidecar-Token': server.token } });
+  assert.equal(tasks.status, 200);
+  assert.equal(touches, 2);
+});
+
+test('app.js boots in a minimal DOM and renders multiple bound tasks as text', async () => {
+  class Node {
+    dataset = {}; style = {}; value = ''; children = []; classList = { add() {} };
+    setAttribute(key, value) { this[key] = value; }
+    addEventListener() {}
+    remove() {}
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    get textContent() { return this.children.map(node => node.textContent ?? node).join(''); }
+  }
+  const html = await (await req('/')).text();
+  const roots = new Map([...html.matchAll(/id="([^"]+)"/g)].map(([, id]) => ['#' + id, new Node()]));
+  const document = { querySelector: id => roots.get(id), documentElement: new Node(), body: { appendChild() {} },
+    createElement: () => new Node(), createTextNode: text => ({ textContent: text }), addEventListener() {} };
+  const data = { sessionBinding: { profile: PROFILE }, tasks: ['mock-doing', 'mock-xss'].map(guid => ({
+    guid, profile: PROFILE, title: tasks.get(guid).summary, description: tasks.get(guid).description,
+  })) };
+  const window = { matchMedia: () => ({ addEventListener() {} }), addEventListener() {},
+    fetch: async () => ({ ok: true, json: async () => data }) };
+  const script = new Script(await (await req('/app.js')).text(), { filename: 'app.js' });
+  script.runInNewContext({ window, document, Node, URLSearchParams, location: new URL(base + '?conversationId=' + CONV_A),
+    getComputedStyle: () => ({ getPropertyValue: () => '' }), setInterval() {} });
+  assert.match(roots.get('#main').textContent, /正在加载飞书任务/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(roots.get('#app')['aria-busy'], 'false');
+  assert.equal(roots.get('#sync-dot').dataset.state, 'live');
+  assert.match(roots.get('#main').textContent, /当前会话绑定任务（2）.*完成侧栏状态联调.*<img src=x onerror=alert\(1\)>/);
 });
 
 test('stylesheet custom properties cannot shadow Antigravity host tokens', async () => {
@@ -345,6 +424,44 @@ describe('conversation tracker', () => {
     assert.equal(r.parentConversationId, 'p');
     assert.equal(conv.findConversationId({ response: { x: { conversation_id: CONV_A } } }), CONV_A);
     assert.equal(conv.findConversationId({ nothing: 1 }), '');
+  });
+
+  test('tracker waits for touch, pauses on idle and resumes without duplicate polling', async t => {
+    let polls = 0;
+    let now = 1000;
+    const tracker = conv.createConversationTracker({ lsAddress: '', csrfToken: '', pollMs: 5, idleMs: 20,
+      now: () => now, readActivity: async () => { polls++; return []; } });
+    t.after(() => tracker.stop());
+    const tick = () => new Promise(resolve => setTimeout(resolve, 25));
+    tracker.start();
+    await tick();
+    assert.equal(polls, 0);
+    tracker.touch();
+    tracker.touch();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(polls, 1);
+    await tick();
+    assert.ok(polls > 1);
+    now += 30;
+    await tick();
+    const asleep = polls;
+    await tick();
+    assert.equal(polls, asleep);
+    tracker.touch();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(polls, asleep + 1);
+  });
+
+  test('idleMs zero disables idle suspension after the first touch', async t => {
+    let polls = 0;
+    const tracker = conv.createConversationTracker({ lsAddress: '', csrfToken: '', pollMs: 5, idleMs: 0,
+      readActivity: async () => { polls++; return []; } });
+    t.after(() => tracker.stop());
+    tracker.start();
+    tracker.touch();
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.ok(polls > 1);
   });
 
   test('polls ListConversations, resolves workspaces in the background and merges activity', async () => {

@@ -1,12 +1,12 @@
 /** Antigravity sidecar: Feishu tasks, local workspace/session bindings, and host navigation. */
-import { timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
-import { dirname, join, basename, resolve as resolvePath } from 'node:path';
+import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { GLOBAL_WORKSPACE, normalizeWorkspaceKey, resolveDataDir, workspaceDisplayName, PLUGIN_NAME } from '../../lib/paths.mjs';
+import { GLOBAL_WORKSPACE, normalizeWorkspaceKey, resolveDataDir, workspaceDisplayName } from '../../lib/paths.mjs';
 import { findTaskSessions, readBindings, sessionBindings } from '../../lib/bindings.mjs';
 import { readRecentActivity } from '../../lib/activity.mjs';
 import { runKanban, KANBAN_STATUS_LABELS } from '../../lib/kanban.mjs';
@@ -53,28 +53,8 @@ export function errorStatus(err) {
   }
 }
 
-/**
- * Resolves the shared plugin data dir for the sidecar.
- * Prioritizes ANTIGRAVITY_EXECUTABLE_DATA_DIR over a leaked PLUGIN_DATA from
- * another plugin (e.g. agy-powertools auto-relaunch leaves its PLUGIN_DATA in
- * Antigravity's environment, while Antigravity sets ANTIGRAVITY_EXECUTABLE_DATA_DIR
- * per sidecar).
- */
 export function resolveSidecarDataDir(dataDir, env = process.env) {
-  const usable = (v) => typeof v === 'string' && v.trim() !== '' && !v.includes('${');
-  if (usable(dataDir)) return resolvePath(dataDir);
-  if (usable(env.AGY_KANBAN_DATA_DIR)) return resolvePath(env.AGY_KANBAN_DATA_DIR);
-  const exe = env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  if (usable(exe) && /sidecar_data[\\/][^\\/]+[\\/][^\\/]+[\\/]data[\\/]?$/.test(exe)) {
-    return resolvePath(exe, '../../../..', 'plugin_data', PLUGIN_NAME);
-  }
-  if (usable(env.PLUGIN_DATA) && basename(resolvePath(env.PLUGIN_DATA)) === PLUGIN_NAME) {
-    return resolvePath(env.PLUGIN_DATA);
-  }
-  if (usable(env.ANTIGRAVITY_APP_DATA_DIR)) {
-    return join(env.ANTIGRAVITY_APP_DATA_DIR, 'plugin_data', PLUGIN_NAME);
-  }
-  return resolveDataDir();
+  return resolveDataDir({ dataDir }, env);
 }
 
 /** Locates sidecar_sdk's preload.js (provides window.sidecar in the iframe). */
@@ -94,6 +74,11 @@ export function findPreloadJs(env = process.env, execArgv = process.execArgv) {
   }
   // Standalone preview: no host bridge. app.js degrades when window.sidecar is absent.
   return '/* sidecar preload unavailable: standalone mode */\n';
+}
+
+function validHost(host) {
+  const match = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i.exec(host);
+  return match && (!match[1] || (Number(match[1]) >= 1 && Number(match[1]) <= 65535));
 }
 
 function safeEqual(a, b) {
@@ -138,7 +123,7 @@ export function buildContinuePrompt(task) {
 
 export function createKanbanServer({
   dataDir,
-  token = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '',
+  token,
   tracker,
   agentapi,
   kanbanOptions = {},
@@ -149,7 +134,7 @@ export function createKanbanServer({
   const opts = { ...kanbanOptions, dataDir: resolvedDataDir };
   const signal = new AbortController();
   const kanban = (action, args) => runKanban(action, args, { ...opts, signal: signal.signal });
-  const cleanToken = String(token || '').trim();
+  const cleanToken = String(token ?? '').trim() || process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN?.trim() || randomBytes(24).toString('hex');
   const preload = preloadJs ?? findPreloadJs();
   const callAgentapi = agentapi || ((args, { projectId } = {}) => runAgentapi(args, {
     env: { ...process.env, ...(projectId ? { ANTIGRAVITY_PROJECT_ID: projectId } : {}) },
@@ -286,19 +271,6 @@ export function createKanbanServer({
       }
       return { conversationId, sent: true, task };
     },
-    '/_sidecar/send-message': (b) => {
-      const args = ['send-message'];
-      if (b.title) args.push('--title', str(b.title, 200));
-      args.push(requireConversationId(b.conversationId), str(b.message));
-      return callAgentapi(args, { projectId: str(b.projectId, 128) || undefined });
-    },
-    '/_sidecar/new-conversation': (b) => {
-      const args = ['new-conversation'];
-      if (/^[a-z_0-9.-]{2,40}$/i.test(String(b.model || ''))) args.push('--model=' + b.model);
-      if (b.title) args.push('--title=' + str(b.title, 200));
-      args.push(str(b.message));
-      return callAgentapi(args, { projectId: str(b.projectId, 128) || undefined });
-    },
     '/_sidecar/get-conversation-metadata': (b) => callAgentapi(['get-conversation-metadata', requireConversationId(b.conversationId)]),
   }));
 
@@ -316,7 +288,6 @@ export function createKanbanServer({
   ]);
 
   function authorized(req, url) {
-    if (!cleanToken) return true;
     const h = req.headers['x-sidecar-token'];
     const provided = String((Array.isArray(h) ? h[0] : h) || url.searchParams.get('token') || '');
     return provided.length > 0 && safeEqual(provided, cleanToken);
@@ -324,7 +295,7 @@ export function createKanbanServer({
 
   function sendJson(res, status, obj) {
     const body = JSON.stringify(obj);
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     res.end(body);
   }
 
@@ -365,6 +336,13 @@ export function createKanbanServer({
   async function handle(req, res) {
     let path = '';
     try {
+      if (req.headersDistinct.host?.length !== 1 || !validHost(req.headers.host)) {
+        return sendJson(res, 403, { error: 'Forbidden' });
+      }
+      if (req.method === 'POST' && (req.headersDistinct['content-type']?.length !== 1
+        || req.headers['content-type'].split(';', 1)[0].trim().toLowerCase() !== 'application/json')) {
+        return sendJson(res, 415, { error: 'Unsupported Media Type' });
+      }
       const url = new URL(req.url || '/', 'http://127.0.0.1');
       path = url.pathname;
       if (req.method === 'GET' || req.method === 'HEAD') {
@@ -377,12 +355,14 @@ export function createKanbanServer({
         const handler = getRoutes.get(path);
         if (handler) {
           if (!authorized(req, url)) return sendJson(res, 401, { error: 'unauthorized' });
+          if (path === '/api/state' || path.startsWith('/api/feishu/')) liveTracker.touch?.();
           return sendJson(res, 200, await handler(Object.fromEntries(url.searchParams)));
         }
         if (postRoutes.has(path)) return sendJson(res, 405, { error: 'Method Not Allowed' });
       } else if (req.method === 'POST') {
         if (!authorized(req, url)) return sendJson(res, 401, { error: 'unauthorized' });
         const handler = postRoutes.get(path);
+        if (handler && path.startsWith('/api/feishu/')) liveTracker.touch?.();
         if (handler) return sendJson(res, 200, { ok: true, ...(await handler(await readBody(req))) });
         if (getRoutes.has(path) || STATIC.has(path)) return sendJson(res, 405, { error: 'Method Not Allowed' });
       } else {
@@ -405,9 +385,10 @@ export function createKanbanServer({
     }
   }
 
-  const server = createServer(handle);
+  // Handle missing Host ourselves so HTTP/1.1 receives the same 403 JSON response.
+  const server = createServer({ requireHostHeader: false }, handle);
   return {
-    server, buildState, dataDir: resolvedDataDir,
+    server, buildState, dataDir: resolvedDataDir, token: cleanToken,
     async listen(port = 0, host = '127.0.0.1') {
       await new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -448,6 +429,9 @@ if (isDirectRun) {
     const app = createKanbanServer();
     app.listen(port, '127.0.0.1').then((addr) => {
       console.log(`[agy-kanban] listening on 127.0.0.1:${addr.port}, data dir ${app.dataDir}`);
+      if (!process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN?.trim()) {
+        console.log(`http://127.0.0.1:${addr.port}/?token=${app.token}`);
+      }
     }).catch((err) => {
       console.error('[agy-kanban] failed to start:', err);
       process.exit(1);

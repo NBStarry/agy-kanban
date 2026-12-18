@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { bindSession, readBindings, saveWorkspaceBinding, updateTaskSessions } from '../lib/bindings.mjs';
 import { writeFeishuCache } from '../lib/feishu.mjs';
-import { readRecentActivity, hasInjectedSession, recordBoundTurn, recordUnboundTurn } from '../lib/activity.mjs';
+import { appendActivity, readRecentActivity, hasInjectedSession, recordBoundTurn, recordUnboundTurn } from '../lib/activity.mjs';
 import { formatResumeBrief, runHook as invokeHook } from '../scripts/hook-runner.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -85,15 +86,23 @@ function seedCache(dataDir, tasks) {
   }, { dataDir });
 }
 
+function seedProfiles(dataDir) {
+  const data = readBindings({ dataDir });
+  data.profileRules = [{ prefix: '/mock/personal', profile: 'personal-alpha' }];
+  fs.writeFileSync(path.join(dataDir, 'bindings.json'), JSON.stringify(data));
+  return data;
+}
+
 test('SessionStart is cache-only, scoped to profile and project, and injects once', async t => {
   const dataDir = tmp(t);
   assert.deepEqual((await runHook('SessionStart', base('global-empty', { workspacePaths: [] }), dataDir)).output, {});
-  const newMatched = await runHook('SessionStart', base('new-ai-project', { workspacePaths: ['/Users/hanzebei/Documents/AI_Projects/TileTrace'] }), dataDir);
+  const seeded = seedProfiles(dataDir);
+  const newMatched = await runHook('SessionStart', base('new-ai-project', { workspacePaths: ['/mock/personal/TileTrace'] }), dataDir);
   const newMatchedText = message(newMatched);
-  assert.match(newMatchedText, /TileTrace.*cli_aa8b0bc29a781cd4.*kanban Skill.*kanban_add.*无需确认/);
+  assert.match(newMatchedText, /TileTrace.*personal-alpha.*kanban Skill.*kanban_add.*无需确认/);
   assert.ok(newMatchedText.length <= 600);
-  assert.equal(fs.existsSync(path.join(dataDir, 'bindings.json')), false);
-  assert.deepEqual((await runHook('SessionStart', base('new-ai-project', { workspacePaths: ['/Users/hanzebei/Documents/AI_Projects/TileTrace'] }), dataDir)).output, {});
+  assert.deepEqual(readBindings({ dataDir }), seeded);
+  assert.deepEqual((await runHook('SessionStart', base('new-ai-project', { workspacePaths: ['/mock/personal/TileTrace'] }), dataDir)).output, {});
   await saveWorkspaceBinding(WS, binding, { dataDir });
   await bindSession('one', binding, { dataDir });
   seedCache(dataDir, [
@@ -144,6 +153,65 @@ test('PreInvocation deduplicates visibility but surfaces acceptance without chan
   seedCache(dataDir, [{ guid: 'task-1', title: '验收登录', completed: true }]);
   assert.deepEqual((await turn('验收通过')).output, {});
   assert.equal(readBindings({ dataDir }).sessions.session.lastNotifiedKey, '');
+});
+
+test('concurrent processes preserve hook counters, injections and activity through compaction', async t => {
+  const dataDir = tmp(t);
+  const log = path.join(dataDir, 'activity.jsonl');
+  const row = JSON.stringify({ conversationId: 'prior', event: 'Stop', terminationReason: 'x'.repeat(80) });
+  fs.writeFileSync(log, (row + '\n').repeat(599));
+  const script = [
+    "import { appendActivity, recordBoundTurn, recordUnboundTurn, markInjectedSession } from './lib/activity.mjs';",
+    'const opts = { dataDir: process.argv[1] };',
+    'const id = process.argv[2];',
+    'markInjectedSession(id, opts);',
+    'for (let i = 0; i < 8; i++) {',
+    "  recordBoundTurn('bound', 'p:t:doing', { status: 'doing' }, opts);",
+    "  recordUnboundTurn('unbound', {}, opts);",
+    "  await appendActivity({ conversationId: id + '-' + i, event: 'Stop' }, opts);",
+    '}',
+  ].join('\n');
+  const ids = Array.from({ length: 6 }, (_, i) => 'worker-' + i);
+  await Promise.all(ids.map(id => promisify(execFile)(process.execPath, ['--input-type=module', '-e', script, dataDir, id], { cwd: ROOT })));
+  const expected = ids.flatMap(id => Array.from({ length: 8 }, (_, i) => id + '-' + i));
+  const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'hook-state.json'), 'utf8'));
+  assert.equal(state.bound.bound.turns, expected.length);
+  assert.equal(state.turns.unbound.count, expected.length);
+  for (const id of ids) assert.ok(hasInjectedSession(id, { dataDir }));
+  const rows = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(rows.length, 400 + expected.length - 2);
+  assert.deepEqual(rows.map(r => r.conversationId).filter(id => id !== 'prior').sort(), expected.sort());
+  const files = ['activity.jsonl', 'hook-state.json', 'injected-sessions.json'];
+  assert.deepEqual(fs.readdirSync(dataDir).sort(), files);
+  for (const file of files) assert.equal(fs.statSync(path.join(dataDir, file)).mode & 0o777, 0o600);
+});
+
+test('recent activity reuses only matching path, size and timestamp and protects existing logs', async t => {
+  const opts = { dataDir: tmp(t) };
+  const file = path.join(opts.dataDir, 'activity.jsonl');
+  const other = { dataDir: tmp(t) };
+  const second = path.join(other.dataDir, 'activity.jsonl');
+  await appendActivity(base('one'), opts);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  fs.chmodSync(file, 0o644);
+  await appendActivity(base('two'), opts);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  fs.copyFileSync(file, second);
+  for (const target of [file, second]) fs.utimesSync(target, 1, 1);
+  const reads = t.mock.method(fs, 'readFileSync');
+  const first = await readRecentActivity({}, opts);
+  first[0].workspacePaths.length = 0;
+  assert.deepEqual((await readRecentActivity({}, opts))[0].workspacePaths, [WS]);
+  assert.equal(reads.mock.callCount(), 1);
+  await readRecentActivity({}, other);
+  assert.equal(reads.mock.callCount(), 2);
+  fs.utimesSync(second, 2, 2);
+  await readRecentActivity({}, other);
+  assert.equal(reads.mock.callCount(), 3);
+  fs.appendFileSync(second, JSON.stringify({ conversationId: 'extra', ts: '2026' }) + '\n');
+  fs.utimesSync(second, 2, 2);
+  assert.equal((await readRecentActivity({}, other)).length, 3);
+  assert.equal(reads.mock.callCount(), 4);
 });
 
 test('bound turn state resets by key, respects six-hour intervals and stays separate and bounded', t => {
@@ -225,13 +293,14 @@ test('PreInvocation nudges unbound multi-turn project sessions on turns 3 and 8 
   const dataDir = tmp(t);
   const legacy = path.join(dataDir, 'store.json');
   fs.writeFileSync(legacy, 'legacy-sentinel');
-  const aiWs = ['/Users/hanzebei/Documents/AI_Projects/超级勇者村'];
+  const seeded = seedProfiles(dataDir);
+  const aiWs = ['/mock/personal/超级勇者村'];
   const turn = (id, invocationNum = 0, workspacePaths = aiWs) => runHook('PreInvocation', base(id, { invocationNum, workspacePaths, lastUserInput: '讨论一下地图系统' }), dataDir);
   assert.deepEqual((await turn('multi', 0)).output, {});
   assert.deepEqual((await turn('multi', 1)).output, {}); // tool sub-invocation does not count as a user turn
   assert.deepEqual((await turn('multi', 0)).output, {});
   const third = await turn('multi', 0);
-  assert.match(message(third), /需求看板必办.*多轮对话.*超级勇者村.*cli_aa8b0bc29a781cd4.*本轮回复前立即核对.*无需询问.*同步进度或收口.*kanban_list.*kanban_start.*kanban_add.*kanban Skill/);
+  assert.match(message(third), /需求看板必办.*多轮对话.*超级勇者村.*personal-alpha.*本轮回复前立即核对.*无需询问.*同步进度或收口.*kanban_list.*kanban_start.*kanban_add.*kanban Skill/);
   for (let i = 4; i <= 7; i++) assert.deepEqual((await turn('multi')).output, {});
   assert.match(message(await turn('multi')), /此前或当前.*开发、PR、配置、脚本或文档改造.*查重.*kanban_start.*用纯文本填 decided\/why\/nextAction/);
   assert.deepEqual((await turn('multi')).output, {});
@@ -242,7 +311,7 @@ test('PreInvocation nudges unbound multi-turn project sessions on turns 3 and 8 
   for (let i = 0; i < 4; i += 1) {
     assert.deepEqual((await turn('global-chat', 0, [])).output, {});
   }
-  assert.equal(fs.existsSync(path.join(dataDir, 'bindings.json')), false);
+  assert.deepEqual(readBindings({ dataDir }), seeded);
   assert.equal(fs.existsSync(path.join(dataDir, 'activity.jsonl')), false);
   assert.equal(fs.readFileSync(legacy, 'utf8'), 'legacy-sentinel');
   // Corrupt hook-state.json fails open and recovers cleanly.

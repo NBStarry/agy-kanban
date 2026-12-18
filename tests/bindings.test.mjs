@@ -6,7 +6,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
 import { bindSession, findTaskSessions, mutateBindings, readBindings, resolveWorkspaceProfile, saveWorkspaceBinding, sessionBindings, unbindSessionTask, updateTaskSessions } from '../lib/bindings.mjs';
-import { getBindingsFilePath, getLockFilePath } from '../lib/paths.mjs';
+import { getBindingsFilePath, getLockFilePath, resolveDataDir } from '../lib/paths.mjs';
+import { withFileLock, withFileLockSync } from '../lib/lock.mjs';
 
 function options(t) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-kanban-bindings-'));
@@ -16,13 +17,18 @@ function options(t) {
 
 test('longest directory prefix, explicit override, no cross-tenant fallback or reseeding', async t => {
   const opts = options(t);
-  const team = '/Users/hanzebei/Documents/4Paradigm/具身智能团队';
-  const ai = '/Users/hanzebei/Documents/AI_Projects';
-  let data = readBindings(opts);
-  assert.equal(resolveWorkspaceProfile(team, data), 'jushen-team');
-  assert.equal(resolveWorkspaceProfile('file://' + encodeURI(team) + '/phanthymotus/', data), 'jushen-team');
+  const team = '/mock/team';
+  const ai = '/mock/personal';
+  assert.deepEqual(readBindings(opts).profileRules, []);
+  await mutateBindings(b => b.profileRules.push(
+    { prefix: team, profile: 'team-alpha' },
+    { prefix: ai, profile: 'personal-alpha' },
+  ), opts);
+  const data = readBindings(opts);
+  assert.equal(resolveWorkspaceProfile(team, data), 'team-alpha');
+  assert.equal(resolveWorkspaceProfile('file://' + encodeURI(team) + '/project/', data), 'team-alpha');
   assert.equal(resolveWorkspaceProfile(team + '-other/proj', data), null);
-  assert.equal(resolveWorkspaceProfile(ai + '/proj', data), 'cli_aa8b0bc29a781cd4');
+  assert.equal(resolveWorkspaceProfile(ai + '/proj', data), 'personal-alpha');
   assert.equal(resolveWorkspaceProfile('/not-configured', data), null);
   await mutateBindings(b => b.profileRules.push({ prefix: ai + '/proj', profile: 'another' }), opts);
   assert.equal(resolveWorkspaceProfile(ai + '/proj/child', readBindings(opts)), 'another');
@@ -97,6 +103,48 @@ test('concurrent process writers merge under store.lock and do not overwrite leg
   assert.equal(Object.keys(readBindings(opts).sessions).length, 8);
   assert.equal(fs.readFileSync(legacy, 'utf8'), 'legacy data');
   assert.deepEqual(fs.readdirSync(opts.dataDir).sort(), ['bindings.json', 'store.json']);
+});
+
+test('locks recover stale directories, respect live claims and never release a successor', async t => {
+  const opts = options(t);
+  const lock = getLockFilePath(opts);
+  const timeout = Object.assign(new Error('timeout'), { code: 'test_timeout' });
+  const quick = { timeoutMs: 0, onTimeout: () => timeout };
+  fs.mkdirSync(lock);
+  fs.utimesSync(lock, 0, 0);
+  const seen = fs.statSync(lock);
+  const marker = `${lock}.claim-${seen.dev}-${seen.ino}-${seen.mtimeMs}`;
+  fs.writeFileSync(marker, 'other reaper');
+  assert.throws(() => withFileLockSync(lock, assert.fail, quick), error => error === timeout);
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'other reaper');
+  fs.utimesSync(marker, 0, 0);
+  const successor = JSON.stringify({ pid: process.pid, token: 'successor', ts: Date.now() });
+  await withFileLock(lock, async () => {
+    const owner = JSON.parse(fs.readFileSync(lock, 'utf8'));
+    assert.ok(owner.token && owner.ts && owner.pid === process.pid);
+    assert.equal(fs.statSync(lock).mode & 0o777, 0o600);
+    await assert.rejects(withFileLock(lock, assert.fail, quick), error => error === timeout);
+    fs.writeFileSync(lock, successor);
+  });
+  assert.equal(fs.readFileSync(lock, 'utf8'), successor);
+  fs.utimesSync(lock, 0, 0);
+  assert.throws(() => withFileLockSync(lock, () => { throw Error('failed mutation'); }), /failed mutation/);
+  assert.deepEqual(fs.readdirSync(opts.dataDir), []);
+});
+
+test('explicit data dir wins over sidecar executable dir, then plugin data', t => {
+  const opts = options(t);
+  const env = {
+    PLUGIN_DATA: path.join(opts.dataDir, 'plugin', 'agy-kanban'),
+    ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(opts.dataDir, 'sidecar_data', 'agy-kanban', 'board', 'data'),
+    AGY_KANBAN_DATA_DIR: path.join(opts.dataDir, 'override'),
+  };
+  assert.equal(resolveDataDir(opts, env), opts.dataDir);
+  assert.equal(resolveDataDir({}, env), env.AGY_KANBAN_DATA_DIR);
+  delete env.AGY_KANBAN_DATA_DIR;
+  assert.equal(resolveDataDir({}, env), path.join(opts.dataDir, 'plugin_data', 'agy-kanban'));
+  delete env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  assert.equal(resolveDataDir({}, env), env.PLUGIN_DATA);
 });
 
 test('invalid existing bindings are not silently reseeded or overwritten', async t => {

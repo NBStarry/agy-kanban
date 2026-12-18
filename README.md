@@ -4,10 +4,7 @@ Antigravity 的跨会话需求看板。飞书任务是唯一真源，MCP 和侧�
 
 ## 工作区与状态
 
-| 工作区目录前缀 | lark-cli profile |
-| --- | --- |
-| /Users/hanzebei/Documents/4Paradigm/具身智能团队 | jushen-team |
-| /Users/hanzebei/Documents/AI_Projects | cli_aa8b0bc29a781cd4 |
+`bindings.json` 中的 `profileRules` 默认为空。可按需添加规则，`prefix` 填工作区的绝对目录前缀，`profile` 填对应的 lark-cli 账号名。
 
 显式工作区绑定优先，其次匹配最长的目录前缀。未命中时，用 kanban_workspace_config 或侧栏绑定账号，不默认选择其他租户。首次创建需求时按工作区目录名（忽略大小写）复用或创建清单；也可显式绑定其他已有清单。
 
